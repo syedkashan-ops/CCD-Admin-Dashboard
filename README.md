@@ -36,3 +36,6 @@ Supabase > Project Settings > API Keys > **Legacy anon, service_role** > `servic
 - Loads up to 100,000 visits in 1,000-row pages with 2-minute caching. For large long-term datasets, implement server-side filtering/pagination.
 - Existing Android anonymous authentication is **not verified employee identity**; do not rely on it for payroll or official compliance without hardening.
 - This does not change the existing Streamlit employee app, Supabase tables, RLS policies, or Android APK.
+
+## V3.0 cleanup
+Outlet master collapsed; duplicate mobile cards and employee history removed (use employee filter and visit details); outlet summaries merged. GPS map, exception and device audit retained. Existing secrets unchanged. Syntax checked only; test on staging.

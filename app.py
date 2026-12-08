@@ -7,10 +7,10 @@ import requests
 import streamlit as st
 import pydeck as pdk
 
-st.set_page_config(page_title="CCD | Admin V2.8", page_icon="📍", layout="wide", initial_sidebar_state="collapsed")
+st.set_page_config(page_title="CCD | Admin V3.0", page_icon="📍", layout="wide", initial_sidebar_state="collapsed")
 st.markdown('''<style>.block-container{padding-top:1rem;max-width:1450px}h1,h2,h3{color:#084a82}div[data-testid="stMetric"]{border:1px solid #dce6ef;border-radius:12px;padding:12px;background:#f8fbff}div[data-testid="stVerticalBlockBorderWrapper"]{border-radius:12px} .stButton>button[kind="primary"]{background:#00815d;border:0}@media(max-width:700px){.block-container{padding:0.7rem}.stDataFrame{font-size:12px}}</style>''', unsafe_allow_html=True)
 st.title("CUSTOMER CARE DAY")
-st.caption("WE CARE. YOU DRIVE. | Admin Dashboard V2.8 | Pakistan Standard Time (PKT)")
+st.caption("WE CARE. YOU DRIVE. | Admin Dashboard V3.0 | Pakistan Standard Time (PKT)")
 
 required = ["SUPABASE_URL", "SUPABASE_SERVICE_ROLE_KEY", "ADMIN_PASSWORD"]
 missing = [key for key in required if not st.secrets.get(key)]
@@ -45,137 +45,139 @@ with st.sidebar:
 
 # V2.0 — authorized administrator master upload. The database remains the
 # source of truth. No upload is committed until preview and confirmation.
-st.subheader("📍 Outlet GPS Master")
-st.caption("Upload an Excel (.xlsx) or CSV master with Code, Name, Latitude and Longitude. "
-           "Existing outlet codes are updated; new codes are added. Missing codes are never deleted.")
+with st.expander("Outlet GPS Master — upload and maintenance", expanded=False):
+    st.subheader("📍 Outlet GPS Master")
+    st.caption("Upload an Excel (.xlsx) or CSV master with Code, Name, Latitude and Longitude. "
+               "Existing outlet codes are updated; new codes are added. Missing codes are never deleted.")
 
-@st.cache_data(ttl=120, show_spinner=False)
-def load_outlet_master():
-    headers = {"apikey": KEY, "Authorization": f"Bearer {KEY}"}
-    result = []
-    for offset in range(0, 100000, 1000):
-        response = requests.get(f"{BASE}/rest/v1/outlets", headers=headers,
-            params={"select":"code,name,latitude,longitude",
-                    "order":"code.asc", "limit":1000, "offset":offset}, timeout=30)
-        response.raise_for_status()
-        page = response.json()
-        result.extend(page)
-        if len(page) < 1000:
-            return pd.DataFrame(result)
-    raise RuntimeError("Outlet Master exceeds 100,000 rows; upload disabled until pagination is extended.")
+    @st.cache_data(ttl=120, show_spinner=False)
+    def load_outlet_master():
+        headers = {"apikey": KEY, "Authorization": f"Bearer {KEY}"}
+        result = []
+        for offset in range(0, 100000, 1000):
+            response = requests.get(f"{BASE}/rest/v1/outlets", headers=headers,
+                params={"select":"code,name,latitude,longitude",
+                        "order":"code.asc", "limit":1000, "offset":offset}, timeout=30)
+            response.raise_for_status()
+            page = response.json()
+            result.extend(page)
+            if len(page) < 1000:
+                return pd.DataFrame(result)
+        raise RuntimeError("Outlet Master exceeds 100,000 rows; upload disabled until pagination is extended.")
 
-def normalize_outlet_master(upload):
-    if upload.name.lower().endswith(".csv"):
-        raw = pd.read_csv(upload, dtype=str, keep_default_na=False)
-    else:
-        raw = pd.read_excel(upload, dtype=str, engine="openpyxl", keep_default_na=False)
-    raw.columns = [str(c).strip().lower().replace(" ", "_") for c in raw.columns]
-    aliases = {"outlet_code":"code", "outlet_name":"name", "lat":"latitude",
-               "lattitude":"latitude", "lon":"longitude", "long":"longitude",
-               "lng":"longitude", "langitude":"longitude"}
-    raw = raw.rename(columns={c:aliases.get(c,c) for c in raw.columns})
-    required_cols = ["code","name","latitude","longitude"]
-    if any(list(raw.columns).count(c) != 1 for c in required_cols):
-        raise ValueError("File must have exactly one column each for Code, Name, Latitude, Longitude.")
-    master = raw[required_cols].copy()
-    master["code"] = master["code"].astype(str).str.strip()
-    master["name"] = master["name"].astype(str).str.strip()
-    # Avoid accepting numeric codes accidentally converted to 114723.0
-    master["code"] = master["code"].str.replace(r"\\.0$", "", regex=True)
-    master["latitude"] = pd.to_numeric(master["latitude"], errors="coerce")
-    master["longitude"] = pd.to_numeric(master["longitude"], errors="coerce")
-    issues = []
-    for idx, r in master.iterrows():
-        errors = []
-        if not r["code"] or not r["code"].isdigit():
-            errors.append("Code must contain digits")
-        if not r["name"] or len(r["name"]) > 200:
-            errors.append("Name is blank or too long")
-        if pd.isna(r["latitude"]) or not -90 <= r["latitude"] <= 90:
-            errors.append("Invalid latitude")
-        if pd.isna(r["longitude"]) or not -180 <= r["longitude"] <= 180:
-            errors.append("Invalid longitude")
-        if errors:
-            issues.append({"Excel row": idx+2, "Code": r["code"], "Issue": "; ".join(errors)})
-    duplicated = master["code"].duplicated(keep=False)
-    for idx, r in master.loc[duplicated].iterrows():
-        issues.append({"Excel row":idx+2, "Code":r["code"], "Issue":"Duplicate code in upload"})
-    return master, pd.DataFrame(issues)
-
-with st.expander("📤 Upload / update Outlet Master", expanded=False):
-    try:
-        current_master = load_outlet_master()
-        st.caption(f"Current registered outlets: {len(current_master):,}")
-        st.dataframe(current_master, use_container_width=True, hide_index=True)
-        current_excel = BytesIO()
-        with pd.ExcelWriter(current_excel, engine="openpyxl") as writer:
-            current_master.to_excel(writer, sheet_name="Outlet Master", index=False)
-        st.download_button("⬇️ Download current master", current_excel.getvalue(),
-            file_name="CCD_Outlet_Master_Current.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-        master_available = True
-    except Exception as exc:
-        st.error(f"Cannot retrieve Outlet Master: {exc}")
-        master_available = False
-        current_master = pd.DataFrame(columns=["code","name","latitude","longitude"])
-
-    template = BytesIO()
-    with pd.ExcelWriter(template, engine="openpyxl") as writer:
-        pd.DataFrame([{"Code":"114723", "Name":"Test Outlet 114723",
-                       "Latitude":24.8912, "Longitude":67.07735}]).to_excel(
-                           writer, sheet_name="Outlet Master", index=False)
-    st.download_button("⬇️ Download Excel master template", template.getvalue(),
-        file_name="CCD_Outlet_Master_Template.xlsx",
-        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-    upload = st.file_uploader("Select master file", type=["xlsx","csv"], key="outlet_master_v20")
-    if upload is not None and master_available:
-        if upload.size > 5_000_000:
-            st.error("File exceeds 5 MB. Split it into smaller uploads.")
+    def normalize_outlet_master(upload):
+        if upload.name.lower().endswith(".csv"):
+            raw = pd.read_csv(upload, dtype=str, keep_default_na=False)
         else:
-            try:
-                proposed, issues = normalize_outlet_master(upload)
-                st.write(f"**Rows received:** {len(proposed):,}")
-                if proposed.empty:
-                    st.error("The uploaded file contains no outlet records.")
-                elif not issues.empty:
-                    st.error("Upload blocked. Correct the following errors and upload again.")
-                    st.dataframe(issues, use_container_width=True, hide_index=True)
-                else:
-                    existing_codes = set(current_master["code"].astype(str))
-                    proposed["Action"] = proposed["code"].map(
-                        lambda c: "Update existing" if c in existing_codes else "Add new")
-                    st.metric("New outlets", int((proposed["Action"]=="Add new").sum()))
-                    st.metric("Existing outlets to update", int((proposed["Action"]=="Update existing").sum()))
-                    st.dataframe(proposed, use_container_width=True, hide_index=True)
-                    st.warning("Confirming will overwrite the name and GPS coordinates of matching outlet codes. "
-                               "Existing attendance records are not deleted. Historical distance calculations "
-                               "may change because the reporting view joins the current outlet master.")
-                    confirm = st.checkbox("I have reviewed the master and approve these changes",
-                                          key="confirm_outlet_master_v20")
-                    if st.button("Apply outlet master to Supabase", type="primary",
-                                 disabled=not confirm, key="apply_outlet_master_v20"):
-                        payload = proposed[["code","name","latitude","longitude"]].to_dict("records")
-                        headers = {"apikey":KEY, "Authorization":f"Bearer {KEY}",
-                                   "Content-Type":"application/json",
-                                   "Prefer":"resolution=merge-duplicates,return=minimal"}
-                        # Small batches prevent oversized requests; report partial failures explicitly.
-                        succeeded = 0
-                        for begin in range(0,len(payload),100):
-                            batch = payload[begin:begin+100]
-                            response = requests.post(f"{BASE}/rest/v1/outlets",
-                                headers=headers, params={"on_conflict":"code"},
-                                json=batch, timeout=40)
-                            if not response.ok:
-                                st.error(f"Upload stopped after {succeeded} records. "
-                                         f"Supabase HTTP {response.status_code}: {response.text[:300]}")
-                                break
-                            succeeded += len(batch)
-                        if succeeded == len(payload):
-                            st.success(f"Outlet Master synchronized successfully: {succeeded} records.")
-                        if succeeded:
-                            st.cache_data.clear()
-            except Exception as exc:
-                st.error(f"Could not process master file: {exc}")
+            raw = pd.read_excel(upload, dtype=str, engine="openpyxl", keep_default_na=False)
+        raw.columns = [str(c).strip().lower().replace(" ", "_") for c in raw.columns]
+        aliases = {"outlet_code":"code", "outlet_name":"name", "lat":"latitude",
+                   "lattitude":"latitude", "lon":"longitude", "long":"longitude",
+                   "lng":"longitude", "langitude":"longitude"}
+        raw = raw.rename(columns={c:aliases.get(c,c) for c in raw.columns})
+        required_cols = ["code","name","latitude","longitude"]
+        if any(list(raw.columns).count(c) != 1 for c in required_cols):
+            raise ValueError("File must have exactly one column each for Code, Name, Latitude, Longitude.")
+        master = raw[required_cols].copy()
+        master["code"] = master["code"].astype(str).str.strip()
+        master["name"] = master["name"].astype(str).str.strip()
+        # Avoid accepting numeric codes accidentally converted to 114723.0
+        master["code"] = master["code"].str.replace(r"\\.0$", "", regex=True)
+        master["latitude"] = pd.to_numeric(master["latitude"], errors="coerce")
+        master["longitude"] = pd.to_numeric(master["longitude"], errors="coerce")
+        issues = []
+        for idx, r in master.iterrows():
+            errors = []
+            if not r["code"] or not r["code"].isdigit():
+                errors.append("Code must contain digits")
+            if not r["name"] or len(r["name"]) > 200:
+                errors.append("Name is blank or too long")
+            if pd.isna(r["latitude"]) or not -90 <= r["latitude"] <= 90:
+                errors.append("Invalid latitude")
+            if pd.isna(r["longitude"]) or not -180 <= r["longitude"] <= 180:
+                errors.append("Invalid longitude")
+            if errors:
+                issues.append({"Excel row": idx+2, "Code": r["code"], "Issue": "; ".join(errors)})
+        duplicated = master["code"].duplicated(keep=False)
+        for idx, r in master.loc[duplicated].iterrows():
+            issues.append({"Excel row":idx+2, "Code":r["code"], "Issue":"Duplicate code in upload"})
+        return master, pd.DataFrame(issues)
+
+    with st.expander("📤 Upload / update Outlet Master", expanded=False):
+        try:
+            current_master = load_outlet_master()
+            st.caption(f"Current registered outlets: {len(current_master):,}")
+            st.dataframe(current_master, use_container_width=True, hide_index=True)
+            current_excel = BytesIO()
+            with pd.ExcelWriter(current_excel, engine="openpyxl") as writer:
+                current_master.to_excel(writer, sheet_name="Outlet Master", index=False)
+            st.download_button("⬇️ Download current master", current_excel.getvalue(),
+                file_name="CCD_Outlet_Master_Current.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+            master_available = True
+        except Exception as exc:
+            st.error(f"Cannot retrieve Outlet Master: {exc}")
+            master_available = False
+            current_master = pd.DataFrame(columns=["code","name","latitude","longitude"])
+
+        template = BytesIO()
+        with pd.ExcelWriter(template, engine="openpyxl") as writer:
+            pd.DataFrame([{"Code":"114723", "Name":"Test Outlet 114723",
+                           "Latitude":24.8912, "Longitude":67.07735}]).to_excel(
+                               writer, sheet_name="Outlet Master", index=False)
+        st.download_button("⬇️ Download Excel master template", template.getvalue(),
+            file_name="CCD_Outlet_Master_Template.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        upload = st.file_uploader("Select master file", type=["xlsx","csv"], key="outlet_master_v20")
+        if upload is not None and master_available:
+            if upload.size > 5_000_000:
+                st.error("File exceeds 5 MB. Split it into smaller uploads.")
+            else:
+                try:
+                    proposed, issues = normalize_outlet_master(upload)
+                    st.write(f"**Rows received:** {len(proposed):,}")
+                    if proposed.empty:
+                        st.error("The uploaded file contains no outlet records.")
+                    elif not issues.empty:
+                        st.error("Upload blocked. Correct the following errors and upload again.")
+                        st.dataframe(issues, use_container_width=True, hide_index=True)
+                    else:
+                        existing_codes = set(current_master["code"].astype(str))
+                        proposed["Action"] = proposed["code"].map(
+                            lambda c: "Update existing" if c in existing_codes else "Add new")
+                        st.metric("New outlets", int((proposed["Action"]=="Add new").sum()))
+                        st.metric("Existing outlets to update", int((proposed["Action"]=="Update existing").sum()))
+                        st.dataframe(proposed, use_container_width=True, hide_index=True)
+                        st.warning("Confirming will overwrite the name and GPS coordinates of matching outlet codes. "
+                                   "Existing attendance records are not deleted. Historical distance calculations "
+                                   "may change because the reporting view joins the current outlet master.")
+                        confirm = st.checkbox("I have reviewed the master and approve these changes",
+                                              key="confirm_outlet_master_v20")
+                        if st.button("Apply outlet master to Supabase", type="primary",
+                                     disabled=not confirm, key="apply_outlet_master_v20"):
+                            payload = proposed[["code","name","latitude","longitude"]].to_dict("records")
+                            headers = {"apikey":KEY, "Authorization":f"Bearer {KEY}",
+                                       "Content-Type":"application/json",
+                                       "Prefer":"resolution=merge-duplicates,return=minimal"}
+                            # Small batches prevent oversized requests; report partial failures explicitly.
+                            succeeded = 0
+                            for begin in range(0,len(payload),100):
+                                batch = payload[begin:begin+100]
+                                response = requests.post(f"{BASE}/rest/v1/outlets",
+                                    headers=headers, params={"on_conflict":"code"},
+                                    json=batch, timeout=40)
+                                if not response.ok:
+                                    st.error(f"Upload stopped after {succeeded} records. "
+                                             f"Supabase HTTP {response.status_code}: {response.text[:300]}")
+                                    break
+                                succeeded += len(batch)
+                            if succeeded == len(payload):
+                                st.success(f"Outlet Master synchronized successfully: {succeeded} records.")
+                            if succeeded:
+                                st.cache_data.clear()
+                except Exception as exc:
+                    st.error(f"Could not process master file: {exc}")
+
 
 @st.cache_data(ttl=120, show_spinner="Loading attendance visits...")
 def load_visits():
@@ -355,7 +357,7 @@ rename = {"employee_code":"Employee code", "employee_name":"Employee name", "out
           "in_accuracy_m":"IN accuracy (m)", "out_accuracy_m":"OUT accuracy (m)", "visit_id":"Visit ID"}
 shown = shown.rename(columns=rename)
 
-st.subheader("📊 Management performance summary — V2.0")
+st.subheader("📊 Outlet performance and compliance")
 st.caption("Compliance is based on recorded GPS distances. Missing GPS distances are shown separately, "
            "not assumed compliant. All figures respect the attendance filters.")
 if not filtered.empty:
@@ -383,6 +385,7 @@ if not filtered.empty:
     grouped["GPS compliance (%)"] = (100*grouped["gps_compliant"]/grouped["visits"]).round(1)
     grouped["Completion (%)"] = (100*grouped["completed"]/grouped["visits"]).round(1)
     grouped = grouped.sort_values(["gps_violations","incomplete","visits"],ascending=[False,False,False])
+    grouped["Average time (hours)"] = overview.groupby(["outlet_code","outlet_name"], dropna=False)["time_spent_hours"].mean().reindex(pd.MultiIndex.from_frame(grouped[["outlet_code","outlet_name"]])).to_numpy().round(2)
     st.dataframe(grouped, use_container_width=True, hide_index=True)
     summary_buffer = BytesIO()
     with pd.ExcelWriter(summary_buffer, engine="openpyxl") as writer:
@@ -408,43 +411,7 @@ else:
 st.subheader("📋 Visit details")
 st.caption("All times shown in PKT (UTC+05:00); distances in metres. Scroll tables horizontally on mobile.")
 st.dataframe(shown, use_container_width=True, hide_index=True)
-if not filtered.empty:
-    st.markdown("**Mobile visit cards**")
-    max_cards = st.select_slider("Cards to show", options=[5,10,20,50], value=10)
-    for _, r in report.head(max_cards).iterrows():
-        with st.container(border=True):
-            st.markdown(f"**{str(r.get('employee_name',''))}** · `{str(r.get('employee_code',''))}`")
-            st.caption(f"Outlet {r.get('outlet_code','')} — {r.get('outlet_name','')} | {r.get('visit_status','')}")
-            st.write(f"**IN:** {r.get('in_time_pkt','—')}  |  **OUT:** {r.get('out_time_pkt','—')}")
-            st.write(f"**Time spent:** {r.get('time_spent_hhmmss','—')}  |  **GPS:** {r.get('outlet_gps_status','—')}")
-            st.write(f"**Outlet distance (IN / OUT):** {r.get('in_outlet_distance_m',float('nan'))} m / {r.get('out_outlet_distance_m',float('nan'))} m")
-            st.write(f"**IN → OUT distance:** {r.get('in_out_distance_m',float('nan'))} m")
-
-# V1.5: selected employee history, using exactly the same filtered data as the main report.
-st.subheader("🕘 Employee attendance history")
-if filtered.empty:
-    st.info("No employee visits available for the selected filters.")
-else:
-    people = (filtered[["employee_code", "employee_name"]].drop_duplicates()
-              .fillna("").astype(str).sort_values(["employee_name", "employee_code"]))
-    person_labels = {f"{r.employee_code} — {r.employee_name}": (r.employee_code, r.employee_name)
-                     for r in people.itertuples(index=False)}
-    chosen_label = st.selectbox("Select an employee to view attendance history", list(person_labels))
-    chosen_code, chosen_name = person_labels[chosen_label]
-    history_mask = (filtered["employee_code"].astype(str).eq(chosen_code) &
-                    filtered["employee_name"].astype(str).eq(chosen_name))
-    history = shown.loc[history_mask].copy()
-    st.metric("Visits for selected employee", len(history))
-    st.dataframe(history, use_container_width=True, hide_index=True)
-    history_buf = BytesIO()
-    with pd.ExcelWriter(history_buf, engine="openpyxl") as writer:
-        history.to_excel(writer, sheet_name="Employee History", index=False)
-    st.download_button("⬇️ Download selected employee history", history_buf.getvalue(),
-        file_name=f"CCD_Employee_{chosen_code}_History.xlsx",
-        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        use_container_width=True)
-
-st.subheader("🗺️ Visit GPS map — V2.0")
+st.subheader("🗺️ Visit GPS map")
 st.caption("Select one visit to compare its actual outlet, GPS IN and GPS OUT coordinates. Lines connect available recorded points only; they do not represent travel routes.")
 
 def find_geo_pair(columns, prefixes):
@@ -650,19 +617,9 @@ else:
         st.write(f"**IN → outlet:** {distance_text('in_outlet_distance_m')}  |  **OUT → outlet:** {distance_text('out_outlet_distance_m')}")
         st.write(f"**IN → OUT:** {distance_text('in_out_distance_m')}  |  **GPS status:** {visit.get('outlet_gps_status','—')}")
         st.caption("Connecting lines are straight-line comparisons, not travel routes. Switch map view to inspect distant locations.")
-st.subheader("🏪 Outlet-wise visits")
-if not filtered.empty:
-    outlet_report = filtered.groupby(["outlet_code", "outlet_name"], dropna=False).agg(
-        visits=("employee_code", "size"), gps_mismatches=("outlet_gps_status", lambda s: int(s.astype(str).str.casefold().eq("mismatch").sum())),
-        avg_time_hours=("time_spent_hours", "mean")
-    ).reset_index().sort_values("visits", ascending=False)
-    outlet_report["avg_time_hours"] = outlet_report["avg_time_hours"].round(2)
-    st.dataframe(outlet_report, use_container_width=True, hide_index=True)
-    st.bar_chart(outlet_report.set_index("outlet_code")["visits"])
-else:
-    outlet_report = pd.DataFrame(columns=["outlet_code", "outlet_name", "visits", "gps_mismatches", "avg_time_hours"])
+outlet_report = grouped if not filtered.empty else pd.DataFrame()
 
-st.subheader("🚨 GPS exception monitoring — V2.0")
+st.subheader("🚨 GPS exception monitoring")
 st.caption("An exception occurs when the recorded IN or OUT location is more than 1,500 metres from the registered outlet. "
            "Distances are straight-line GPS measurements, not road distances. Uses the selected date, employee and outlet filters.")
 threshold_m = 1500.0
@@ -784,6 +741,6 @@ employee_export = employee_summary if not filtered.empty else pd.DataFrame(colum
 excel = build_excel(shown.to_json(orient="records"), outlet_report.to_json(orient="records"),
                     employee_export.to_json(orient="records"), exceptions.to_json(orient="records"),
                     shared_visits.to_json(orient="records", date_format="iso"))
-st.download_button("⬇️ Download Excel (5 sheets)", excel, file_name=f"CCD_Attendance_Device_Audit_V2_8_{now_pkt.isoformat()}.xlsx",
+st.download_button("⬇️ Download Excel (5 sheets)", excel, file_name=f"CCD_Attendance_V3_0_{now_pkt.isoformat()}.xlsx",
                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", type="primary", use_container_width=True)
 st.caption("Attendance reporting is read-only. Outlet Master edits require administrator confirmation. Never put server secrets in GitHub.")
