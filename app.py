@@ -7,10 +7,10 @@ import requests
 import streamlit as st
 import pydeck as pdk
 
-st.set_page_config(page_title="CCD | Admin V4.1", page_icon="📍", layout="wide", initial_sidebar_state="collapsed")
+st.set_page_config(page_title="CCD | Admin V4.2", page_icon="📍", layout="wide", initial_sidebar_state="collapsed")
 st.markdown('''<style>.block-container{padding-top:1rem;max-width:1450px}h1,h2,h3{color:#084a82}div[data-testid="stMetric"]{border:1px solid #dce6ef;border-radius:12px;padding:12px;background:#f8fbff}div[data-testid="stVerticalBlockBorderWrapper"]{border-radius:12px} .stButton>button[kind="primary"]{background:#00815d;border:0}@media(max-width:700px){.block-container{padding:0.7rem}.stDataFrame{font-size:12px}}</style>''', unsafe_allow_html=True)
 st.title("CUSTOMER CARE DAY")
-st.caption("WE CARE. YOU DRIVE. | Admin Dashboard V4.1 | Pakistan Standard Time (PKT)")
+st.caption("WE CARE. YOU DRIVE. | Admin Dashboard V4.2 | Pakistan Standard Time (PKT)")
 
 required = ["SUPABASE_URL", "SUPABASE_SERVICE_ROLE_KEY", "ADMIN_PASSWORD"]
 missing = [key for key in required if not st.secrets.get(key)]
@@ -52,7 +52,87 @@ def competition_rpc(name, payload):
         raise RuntimeError(f"HTTP {r.status_code}: {message}")
     return r.json() if r.content else None
 
-if st.sidebar.radio("Workspace", ["Attendance", "Champions League (TEST)"]) == "Champions League (TEST)":
+import json, base64, re
+
+def gemini_draft(prompt, image=None):
+    key = str(st.secrets.get('GEMINI_API_KEY',''))
+    model = str(st.secrets.get('GEMINI_MODEL','gemini-2.5-flash'))
+    if not key: raise ValueError('Add GEMINI_API_KEY to Streamlit Secrets first.')
+    if not re.fullmatch(r'[A-Za-z0-9._-]+',model): raise ValueError('Invalid Gemini model name')
+    parts=[{'text':prompt}]
+    if image: parts.append({'inline_data':{'mime_type':'image/jpeg','data':image.split(',',1)[1]}})
+    r=requests.post(f'https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent',headers={'x-goog-api-key':key},json={'contents':[{'parts':parts}],'generationConfig':{'responseMimeType':'application/json'}},timeout=90)
+    if not r.ok: raise ValueError(f'Gemini request failed (HTTP {r.status_code}). Check model, quota and key.')
+    return json.loads(''.join(p.get('text','') for p in r.json()['candidates'][0]['content']['parts']))
+
+def bank_page():
+    st.header('Question & Hazard Bank — TEST ONLY')
+    st.caption('New content is saved unapproved. Review before allocation. Existing game uses six questions and two scenes; this update does not change that count.')
+    bank=competition_rpc('ccd_admin_bank_list',{})
+    a,b=st.columns(2)
+    a.metric('Approved customer service questions',f"{sum(x['approved'] for x in bank['cs'])} / 200")
+    b.metric('Approved HSE scenes',f"{sum(x['approved'] for x in bank['hse'])} / 50")
+    mode=st.radio('Content type',['Customer Service','HSE Hazard'],horizontal=True)
+    game='cs' if mode=='Customer Service' else 'hse'
+    with st.expander('Create draft',expanded=True):
+        if game=='cs':
+            topic=st.text_input('Scenario topic','Customer complaint at a petrol station')
+            if st.button('Generate AI question'):
+                st.session_state['cs_draft']=json.dumps(gemini_draft('Create one realistic petrol station customer service scenario on '+topic+'. Return JSON object with title, prompt, options (six distinct strings ordered best to worst), marks exactly [100,80,60,40,20,0]. Avoid unsupported company policy claims.'),ensure_ascii=False,indent=2)
+            default={'title':'','prompt':'','options':['']*6,'marks':[100,80,60,40,20,0]}
+            draft=st.text_area('Editable question JSON',value=st.session_state.get('cs_draft',json.dumps(default,indent=2)),height=300,key='cs_editor_'+str(hash(st.session_state.get('cs_draft',''))))
+            if st.button('Save question draft'):
+                competition_rpc('ccd_admin_bank_add',{'p_game':game,'p_content':json.loads(draft),'p_image':None,'p_difficulty':None,'p_source':None}); st.rerun()
+        else:
+            from PIL import Image, ImageOps, ImageDraw
+            uploaded=st.file_uploader('Upload actual or externally AI-generated photograph',type=['jpg','jpeg','png','webp'])
+            source=st.selectbox('Image source / rights',['Authorized outlet photograph','AI-generated synthetic photograph'])
+            rights=st.checkbox('I have permission to use this image and send it to AI if requested')
+            difficulty=st.selectbox('Difficulty',[1,2,3],index=1)
+            if uploaded and rights:
+                im=ImageOps.exif_transpose(Image.open(uploaded)).convert('RGB'); im.thumbnail((1280,1280)); buf=BytesIO(); im.save(buf,format='JPEG',quality=82)
+                data='data:image/jpeg;base64,'+base64.b64encode(buf.getvalue()).decode()
+                fingerprint=__import__('hashlib').sha256(buf.getvalue()).hexdigest()
+                st.image(im,caption='Exact image used for normalized hazard mapping')
+                if st.button('AI suggest hazard map'):
+                    st.session_state['map_'+fingerprint]=json.dumps(gemini_draft('Identify only clearly visible hazards. Return JSON array of rows [xmin,ymin,xmax,ymax,description,category,corrective action]. Coordinates normalized 0 to 1 from top left. Categories: Mechanical, Electrical, Fire and explosion, Trip / fall, Housekeeping, Emergency access, Environmental, Other. Do not infer hidden hazards. Return at most 10 rows.',data),indent=2)
+                draft=st.text_area('Editable hazard map JSON',value=st.session_state.get('map_'+fingerprint,'[]'),height=250,key='map_editor_'+fingerprint+'_'+str(hash(st.session_state.get('map_'+fingerprint,''))))
+                if st.button('Preview hazard rectangles'):
+                    overlay=im.copy(); draw=ImageDraw.Draw(overlay)
+                    for n,h in enumerate(json.loads(draft),1):
+                        x,y,X,Y=[float(v) for v in h[:4]]; draw.rectangle((x*im.width,y*im.height,X*im.width,Y*im.height),outline='red',width=4); draw.text((x*im.width,y*im.height),str(n),fill='yellow',stroke_width=2,stroke_fill='black')
+                    st.image(overlay)
+                if st.button('Save HSE draft'):
+                    competition_rpc('ccd_admin_bank_add',{'p_game':game,'p_content':json.loads(draft),'p_image':data,'p_difficulty':difficulty,'p_source':source}); st.rerun()
+    st.subheader('Review existing content')
+    rows=bank[game]
+    if not rows: st.info('No items'); return
+    byid={r['id']:r for r in rows}
+    selected=st.selectbox('Select item',list(byid),format_func=lambda k: ('Approved' if byid[k]['approved'] else 'Unapproved')+' | '+(byid[k].get('content',{}).get('title','HSE scene'))+' | '+k[:8])
+    row=byid[selected]
+    if game=='cs': st.json(row['content'])
+    else:
+        raw=competition_rpc('ccd_admin_bank_image',{'p_id':selected})
+        if raw and raw.startswith('data:image/'):
+            from PIL import Image, ImageDraw
+            preview=Image.open(BytesIO(base64.b64decode(raw.split(',',1)[1]))).convert('RGB'); draw=ImageDraw.Draw(preview)
+            for n,h in enumerate(row['hazard_map'],1):
+                x,y,X,Y=h[:4]; draw.rectangle((x*preview.width,y*preview.height,X*preview.width,Y*preview.height),outline='red',width=4); draw.text((x*preview.width,y*preview.height),str(n),fill='yellow',stroke_width=2,stroke_fill='black')
+            st.image(preview)
+        st.json(row['hazard_map'])
+    confirmed=st.checkbox('I reviewed the content, scoring and image rights',key='review_'+selected)
+    action=st.selectbox('Action',['approve','disable','delete'])
+    typed=st.text_input('Type DELETE for permanent deletion') if action=='delete' else ''
+    if st.button('Apply content action',disabled=not confirmed or (action=='delete' and typed!='DELETE')):
+        competition_rpc('ccd_admin_bank_status',{'p_game':game,'p_id':selected,'p_action':action}); st.rerun()
+
+workspace=st.sidebar.radio('Workspace',['Attendance','Champions League (TEST)','Question & Hazard Bank (TEST)'])
+if workspace=='Question & Hazard Bank (TEST)':
+    try: bank_page()
+    except Exception as exc: st.error('Content operation failed: '+str(exc))
+    st.stop()
+
+if workspace == "Champions League (TEST)":
     st.header("CCD Champions League — TEST ONLY")
     st.warning("Official competition remains disabled. All scores shown here are test scores.")
     try:
