@@ -7,10 +7,10 @@ import requests
 import streamlit as st
 import pydeck as pdk
 
-st.set_page_config(page_title="CCD | Admin V4.2", page_icon="📍", layout="wide", initial_sidebar_state="collapsed")
+st.set_page_config(page_title="CCD | Admin V4.2.1", page_icon="📍", layout="wide", initial_sidebar_state="collapsed")
 st.markdown('''<style>.block-container{padding-top:1rem;max-width:1450px}h1,h2,h3{color:#084a82}div[data-testid="stMetric"]{border:1px solid #dce6ef;border-radius:12px;padding:12px;background:#f8fbff}div[data-testid="stVerticalBlockBorderWrapper"]{border-radius:12px} .stButton>button[kind="primary"]{background:#00815d;border:0}@media(max-width:700px){.block-container{padding:0.7rem}.stDataFrame{font-size:12px}}</style>''', unsafe_allow_html=True)
 st.title("CUSTOMER CARE DAY")
-st.caption("WE CARE. YOU DRIVE. | Admin Dashboard V4.2 | Pakistan Standard Time (PKT)")
+st.caption("WE CARE. YOU DRIVE. | Admin Dashboard V4.2.1 | Pakistan Standard Time (PKT)")
 
 required = ["SUPABASE_URL", "SUPABASE_SERVICE_ROLE_KEY", "ADMIN_PASSWORD"]
 missing = [key for key in required if not st.secrets.get(key)]
@@ -54,19 +54,84 @@ def competition_rpc(name, payload):
 
 import json, base64, re
 
+def validate_ai_draft(value, image=False):
+    def nonempty(v): return isinstance(v,str) and bool(v.strip())
+    if not image:
+        if not isinstance(value,dict) or not all(nonempty(value.get(k)) for k in ('title','prompt')):
+            raise ValueError('Invalid question structure')
+        opts=value.get('options')
+        if not isinstance(opts,list) or len(opts)!=6 or not all(nonempty(v) for v in opts) or len({v.strip().casefold() for v in opts})!=6 or value.get('marks')!=[100,80,60,40,20,0]:
+            raise ValueError('Invalid options or marks')
+    else:
+        categories={'Mechanical','Electrical','Fire and explosion','Trip / fall','Housekeeping','Emergency access','Environmental','Other'}
+        if not isinstance(value,list) or len(value)>10: raise ValueError('Invalid hazard list')
+        for h in value:
+            if not isinstance(h,list) or len(h)!=7 or not all(type(v) in (int,float) for v in h[:4]) or not (0<=h[0]<h[2]<=1 and 0<=h[1]<h[3]<=1) or not all(nonempty(v) for v in h[4:]) or h[5] not in categories:
+                raise ValueError('Invalid hazard coordinates or category')
+    return value
+
 def gemini_draft(prompt, image=None):
-    key = str(st.secrets.get('GEMINI_API_KEY',''))
-    model = str(st.secrets.get('GEMINI_MODEL','gemini-2.5-flash'))
+    import time
+    key=str(st.secrets.get('GEMINI_API_KEY','')).strip()
     if not key: raise ValueError('Add GEMINI_API_KEY to Streamlit Secrets first.')
-    if not re.fullmatch(r'[A-Za-z0-9._-]+',model): raise ValueError('Invalid Gemini model name')
+    base='https://generativelanguage.googleapis.com/v1beta/models'
+    headers={'x-goog-api-key':key}
+    preferred=str(st.secrets.get('GEMINI_MODEL','')).removeprefix('models/')
+    deadline=time.monotonic()+150
+    models=[]; token=None
+    try:
+        for _ in range(5):
+            params={'pageSize':100}
+            if token: params['pageToken']=token
+            r=requests.get(base,headers=headers,params=params,timeout=10)
+            if not r.ok: raise ValueError(f'Model discovery failed (HTTP {r.status_code}). Check API key and access.')
+            page=r.json()
+            for m in page.get('models',[]):
+                name=m.get('name','').removeprefix('models/')
+                if re.fullmatch(r'gemini-[A-Za-z0-9._-]+',name) and 'generateContent' in m.get('supportedGenerationMethods',[]) and not any(x in name.lower() for x in ('embedding','image','tts','audio','live','robotics','computer-use','deep-research')):
+                    models.append(name)
+            token=page.get('nextPageToken')
+            if not token: break
+    except requests.RequestException:
+        raise ValueError('Gemini model discovery could not connect. Try again later.') from None
+    def rank(name):
+        version=re.match(r'gemini-(\d+)(?:\.(\d+))?',name)
+        v=tuple(int(x or 0) for x in version.groups()) if version else (0,0)
+        return (name==preferred, 'flash' in name, 'preview' not in name and 'exp' not in name, 'lite' not in name, v)
+    models=sorted(set(models),key=rank,reverse=True)
+    # Reserve a fallback slot for Flash-Lite if available.
+    lite=next((m for m in models if 'flash-lite' in m),None)
+    if lite and lite not in models[:3]: models.remove(lite); models.insert(2,lite)
+    if not models: raise ValueError('No compatible Gemini generation models discovered.')
     parts=[{'text':prompt}]
     if image: parts.append({'inline_data':{'mime_type':'image/jpeg','data':image.split(',',1)[1]}})
-    r=requests.post(f'https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent',headers={'x-goog-api-key':key},json={'contents':[{'parts':parts}],'generationConfig':{'responseMimeType':'application/json'}},timeout=90)
-    if not r.ok: raise ValueError(f'Gemini request failed (HTTP {r.status_code}). Check model, quota and key.')
-    return json.loads(''.join(p.get('text','') for p in r.json()['candidates'][0]['content']['parts']))
+    failures=[]
+    for model in models[:5]:
+        remaining=deadline-time.monotonic()
+        if remaining<3: break
+        try:
+            r=requests.post(f'{base}/{model}:generateContent',headers=headers,json={'contents':[{'parts':parts}],'generationConfig':{'responseMimeType':'application/json'}},timeout=min(35,remaining))
+        except requests.RequestException:
+            failures.append(model+': connection/timeout'); continue
+        if r.status_code in (401,403): raise ValueError(f'Gemini authorization failed (HTTP {r.status_code}). Check API key and permissions.')
+        if not r.ok:
+            failures.append(f'{model}: HTTP {r.status_code}'); continue
+        try:
+            candidate=r.json()['candidates'][0]
+            if candidate.get('finishReason','STOP')!='STOP': raise ValueError('Incomplete response')
+            value=json.loads(''.join(p.get('text','') for p in candidate['content']['parts'] if not p.get('thought')))
+            validate_ai_draft(value,bool(image))
+        except (ValueError,KeyError,IndexError,TypeError,AttributeError):
+            failures.append(model+': invalid or incomplete draft'); continue
+        st.session_state['gemini_last_model']=model
+        st.success('AI draft generated using '+model)
+        if failures: st.caption('Fallback used: '+'; '.join(failures))
+        return value
+    raise ValueError('No valid AI draft generated. Existing drafts are unchanged. '+ '; '.join(failures))
 
 def bank_page():
     st.header('Question & Hazard Bank — TEST ONLY')
+    if st.session_state.get('gemini_last_model'): st.caption('Last successful AI model: '+st.session_state['gemini_last_model'])
     st.caption('New content is saved unapproved. Review before allocation. Existing game uses six questions and two scenes; this update does not change that count.')
     bank=competition_rpc('ccd_admin_bank_list',{})
     a,b=st.columns(2)
