@@ -7,10 +7,10 @@ import requests
 import streamlit as st
 import pydeck as pdk
 
-st.set_page_config(page_title="CCD | Admin V2.8", page_icon="📍", layout="wide", initial_sidebar_state="collapsed")
+st.set_page_config(page_title="CCD | Admin V4.1", page_icon="📍", layout="wide", initial_sidebar_state="collapsed")
 st.markdown('''<style>.block-container{padding-top:1rem;max-width:1450px}h1,h2,h3{color:#084a82}div[data-testid="stMetric"]{border:1px solid #dce6ef;border-radius:12px;padding:12px;background:#f8fbff}div[data-testid="stVerticalBlockBorderWrapper"]{border-radius:12px} .stButton>button[kind="primary"]{background:#00815d;border:0}@media(max-width:700px){.block-container{padding:0.7rem}.stDataFrame{font-size:12px}}</style>''', unsafe_allow_html=True)
 st.title("CUSTOMER CARE DAY")
-st.caption("WE CARE. YOU DRIVE. | Admin Dashboard V2.8 | Pakistan Standard Time (PKT)")
+st.caption("WE CARE. YOU DRIVE. | Admin Dashboard V4.1 | Pakistan Standard Time (PKT)")
 
 required = ["SUPABASE_URL", "SUPABASE_SERVICE_ROLE_KEY", "ADMIN_PASSWORD"]
 missing = [key for key in required if not st.secrets.get(key)]
@@ -46,7 +46,10 @@ with st.sidebar:
 # Phase 6: isolated test administration, server-only service role.
 def competition_rpc(name, payload):
     r = requests.post(f"{BASE}/rest/v1/rpc/{name}", json=payload, headers={"apikey":KEY,"Authorization":f"Bearer {KEY}"}, timeout=30)
-    r.raise_for_status()
+    if not r.ok:
+        try: message = r.json().get("message", "Request rejected")
+        except ValueError: message = "Request rejected"
+        raise RuntimeError(f"HTTP {r.status_code}: {message}")
     return r.json() if r.content else None
 
 if st.sidebar.radio("Workspace", ["Attendance", "Champions League (TEST)"]) == "Champions League (TEST)":
@@ -64,13 +67,47 @@ if st.sidebar.radio("Workspace", ["Attendance", "Champions League (TEST)"]) == "
                 e = datetime.strptime(end,"%Y-%m-%d %H:%M").replace(tzinfo=tz)
                 competition_rpc("ccd_admin_test_event", {"p_title":title,"p_start":s.isoformat(),"p_end":e.isoformat()})
                 st.rerun()
-        if events:
-            event = st.selectbox("Test event", events, format_func=lambda x: x['title']+' | '+x['starts_at'])
-            st.write("Test allocation enabled:", event['allocation_test_enabled'])
-            confirm = st.checkbox("Confirm change to selected test event")
-            if st.button("Disable test allocation" if event['allocation_test_enabled'] else "Enable test allocation", disabled=not confirm):
-                competition_rpc("ccd_admin_test_toggle", {"p_event":event['id'],"p_enabled":not event['allocation_test_enabled']})
+        tz = ZoneInfo("Asia/Karachi")
+        def pkt(value):
+            return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(tz)
+        def status(ev):
+            now = datetime.now(tz)
+            if ev.get("archived_at"): return "Archived"
+            if pkt(ev["ends_at"]) <= now: return "Expired"
+            if not ev["allocation_test_enabled"]: return "Disabled"
+            if pkt(ev["starts_at"]) > now: return "Scheduled"
+            return "Active"
+        show_archived = st.checkbox("Show archived events")
+        visible = [ev for ev in events if show_archived or not ev.get("archived_at")]
+        if visible:
+            by_id = {ev['id']:ev for ev in visible}
+            selected = st.selectbox("Test event", list(by_id), format_func=lambda k: f"{by_id[k]['title']} | {pkt(by_id[k]['starts_at']):%d %b %Y %H:%M} PKT | {status(by_id[k])} | {k[:8]}")
+            event = by_id[selected]
+            st.write("Status:", status(event), "| Allocation enabled:", event['allocation_test_enabled'])
+            st.caption(f"{pkt(event['starts_at']):%d %b %Y %H:%M} – {pkt(event['ends_at']):%d %b %Y %H:%M} PKT")
+            confirm = st.checkbox("Confirm allocation change", key="toggle_"+selected)
+            if st.button("Disable test allocation" if event['allocation_test_enabled'] else "Enable test allocation", disabled=not confirm or bool(event.get('archived_at'))):
+                competition_rpc("ccd_admin_test_toggle", {"p_event":selected,"p_enabled":not event['allocation_test_enabled']})
                 st.rerun()
+            def manage(action, title=None, start=None, end=None):
+                competition_rpc("ccd_admin_test_manage", {"p_event":selected,"p_action":action,"p_title":title,"p_start":start,"p_end":end})
+                st.rerun()
+            with st.expander("Edit, archive or delete selected event"):
+                if event['allocation_test_enabled']:
+                    st.info("Disable allocation before making changes.")
+                elif event.get('archived_at'):
+                    if st.button("Restore archived event (disabled)"): manage("restore")
+                else:
+                    st.caption("Editing and permanent deletion are restricted to events without attempts. Archive events with participation history.")
+                    with st.form("edit_"+selected):
+                        title = st.text_input("Event title", value=event['title'])
+                        start = st.text_input("Start (PKT)", value=pkt(event['starts_at']).strftime("%Y-%m-%d %H:%M"))
+                        end = st.text_input("End (PKT)", value=pkt(event['ends_at']).strftime("%Y-%m-%d %H:%M"))
+                        if st.form_submit_button("Save event changes"):
+                            manage("edit",title,datetime.strptime(start,"%Y-%m-%d %H:%M").replace(tzinfo=tz).isoformat(),datetime.strptime(end,"%Y-%m-%d %H:%M").replace(tzinfo=tz).isoformat())
+                    if st.button("Archive event (preserve history)"): manage("archive")
+                    typed = st.text_input("Type DELETE to permanently remove this empty event", key="delete_"+selected)
+                    if st.button("Permanently delete event", disabled=typed!="DELETE"): manage("delete")
             df = pd.DataFrame(competition_rpc("ccd_admin_test_report", {"p_event":event['id']}))
             if df.empty:
                 st.info("No submitted test results")
