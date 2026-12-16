@@ -7,10 +7,10 @@ import requests
 import streamlit as st
 import pydeck as pdk
 
-st.set_page_config(page_title="CCD | Admin V4.3", page_icon="📍", layout="wide", initial_sidebar_state="collapsed")
+st.set_page_config(page_title="CCD | Admin V4.3.1", page_icon="📍", layout="wide", initial_sidebar_state="collapsed")
 st.markdown('''<style>.block-container{padding-top:1rem;max-width:1450px}h1,h2,h3{color:#084a82}div[data-testid="stMetric"]{border:1px solid #dce6ef;border-radius:12px;padding:12px;background:#f8fbff}div[data-testid="stVerticalBlockBorderWrapper"]{border-radius:12px} .stButton>button[kind="primary"]{background:#00815d;border:0}@media(max-width:700px){.block-container{padding:0.7rem}.stDataFrame{font-size:12px}}</style>''', unsafe_allow_html=True)
 st.title("CUSTOMER CARE DAY")
-st.caption("WE CARE. YOU DRIVE. | Admin Dashboard V4.3 | Pakistan Standard Time (PKT)")
+st.caption("WE CARE. YOU DRIVE. | Admin Dashboard V4.3.1 | Pakistan Standard Time (PKT)")
 
 required = ["SUPABASE_URL", "SUPABASE_SERVICE_ROLE_KEY", "ADMIN_PASSWORD"]
 missing = [key for key in required if not st.secrets.get(key)]
@@ -52,7 +52,7 @@ def competition_rpc(name, payload):
         raise RuntimeError(f"HTTP {r.status_code}: {message}")
     return r.json() if r.content else None
 
-import json, base64, re
+import json, base64, re, time, random
 
 def validate_ai_draft(value, image=False):
     def nonempty(v): return isinstance(v,str) and bool(v.strip())
@@ -70,21 +70,25 @@ def validate_ai_draft(value, image=False):
                 raise ValueError('Invalid hazard coordinates or category')
     return value
 
-def gemini_draft(prompt, image=None, batch=False):
-    import time
+class GeminiUnavailable(ValueError):
+    """Recoverable Gemini service issue; no saved content is rolled back."""
+
+def gemini_models(force=False):
     key=str(st.secrets.get('GEMINI_API_KEY','')).strip()
-    if not key: raise ValueError('Add GEMINI_API_KEY to Streamlit Secrets first.')
+    if not key: raise ValueError('Add GEMINI_API_KEY to Streamlit Secrets first, or import the ready-made bank.')
+    cache=st.session_state.get('ccd_model_cache')
+    if not force and cache and time.monotonic()-cache[0]<900:
+        return cache[1]
     base='https://generativelanguage.googleapis.com/v1beta/models'
     headers={'x-goog-api-key':key}
-    preferred=str(st.secrets.get('GEMINI_MODEL','')).removeprefix('models/')
-    deadline=time.monotonic()+150
     models=[]; token=None
     try:
         for _ in range(5):
             params={'pageSize':100}
             if token: params['pageToken']=token
-            r=requests.get(base,headers=headers,params=params,timeout=10)
-            if not r.ok: raise ValueError(f'Model discovery failed (HTTP {r.status_code}). Check API key and access.')
+            r=requests.get(base,headers=headers,params=params,timeout=(8,20))
+            if r.status_code in (401,403): raise ValueError('Gemini authorization failed. Check Streamlit Secrets and permissions.')
+            if not r.ok: raise GeminiUnavailable(f'Model discovery unavailable (HTTP {r.status_code}).')
             page=r.json()
             for m in page.get('models',[]):
                 name=m.get('name','').removeprefix('models/')
@@ -93,45 +97,87 @@ def gemini_draft(prompt, image=None, batch=False):
             token=page.get('nextPageToken')
             if not token: break
     except requests.RequestException:
-        raise ValueError('Gemini model discovery could not connect. Try again later.') from None
+        raise GeminiUnavailable('Gemini model discovery could not connect.') from None
+    preferred=str(st.secrets.get('GEMINI_MODEL','')).removeprefix('models/')
     def rank(name):
         version=re.match(r'gemini-(\d+)(?:\.(\d+))?',name)
         v=tuple(int(x or 0) for x in version.groups()) if version else (0,0)
-        return (name==preferred, 'flash' in name, 'preview' not in name and 'exp' not in name, 'lite' not in name, v)
+        stable=not any(x in name for x in ('preview','exp'))
+        return (name==preferred, stable, 'flash' in name, 'lite' in name, v)
     models=sorted(set(models),key=rank,reverse=True)
-    # Reserve a fallback slot for Flash-Lite if available.
-    lite=next((m for m in models if 'flash-lite' in m),None)
-    if lite and lite not in models[:3]: models.remove(lite); models.insert(2,lite)
-    if not models: raise ValueError('No compatible Gemini generation models discovered.')
-    parts=[{'text':prompt}]
-    if image: parts.append({'inline_data':{'mime_type':'image/jpeg','data':image.split(',',1)[1]}})
-    failures=[]
-    for model in models[:5]:
-        remaining=deadline-time.monotonic()
-        if remaining<3: break
-        try:
-            r=requests.post(f'{base}/{model}:generateContent',headers=headers,json={'contents':[{'parts':parts}],'generationConfig':{'responseMimeType':'application/json'}},timeout=min(35,remaining))
-        except requests.RequestException:
-            failures.append(model+': connection/timeout'); continue
-        if r.status_code in (401,403): raise ValueError(f'Gemini authorization failed (HTTP {r.status_code}). Check API key and permissions.')
-        if not r.ok:
-            failures.append(f'{model}: HTTP {r.status_code}'); continue
-        try:
-            candidate=r.json()['candidates'][0]
-            if candidate.get('finishReason','STOP')!='STOP': raise ValueError('Incomplete response')
-            value=json.loads(''.join(p.get('text','') for p in candidate['content']['parts'] if not p.get('thought')))
-            
-            if batch:
-                if not isinstance(value,list) or not 1<=len(value)<=10: raise ValueError("Invalid batch")
-                for item in value: validate_ai_draft(item)
-            else: validate_ai_draft(value,bool(image))
-        except (ValueError,KeyError,IndexError,TypeError,AttributeError):
-            failures.append(model+': invalid or incomplete draft'); continue
-        st.session_state['gemini_last_model']=model
-        st.success('AI draft generated using '+model)
-        if failures: st.caption('Fallback used: '+'; '.join(failures))
-        return value
-    raise ValueError('No valid AI draft generated. Existing drafts are unchanged. '+ '; '.join(failures))
+    if not models: raise GeminiUnavailable('No compatible Gemini generation models discovered.')
+    st.session_state['ccd_model_cache']=(time.monotonic(),models)
+    return models
+
+def gemini_draft(prompt, image=None, batch=False, sizes=None, deadline=None):
+    key=str(st.secrets.get('GEMINI_API_KEY','')).strip()
+    models=gemini_models()
+    base='https://generativelanguage.googleapis.com/v1beta/models'
+    headers={'x-goog-api-key':key}
+    deadline=deadline or (time.monotonic()+240)
+    last=st.session_state.get('gemini_last_model')
+    if last in models:
+        models=[last]+[m for m in models if m!=last]
+    cooldown=st.session_state.setdefault('ccd_model_cooldown',{})
+    sizes=list(dict.fromkeys(sizes or ([5,3,1] if batch else [1])))
+    failures=[]; tries=0; used=set()
+    # Allow another model at each smaller size; stop after bounded attempts.
+    for n in sizes:
+        for _ in range(3 if n==sizes[-1] else 1):
+            remaining=deadline-time.monotonic()
+            if remaining<12 or tries>=5: break
+            available=[m for m in models if cooldown.get(m,0)<=time.monotonic()]
+            fresh=[m for m in available if m not in used]
+            if not available:
+                wait=min((cooldown.get(m,0)-time.monotonic() for m in models),default=999)
+                if 0<wait<=15 and remaining>wait+15:
+                    time.sleep(wait+.1)
+                    available=[m for m in models if cooldown.get(m,0)<=time.monotonic()]
+                    fresh=[m for m in available if m not in used]
+                if not available: break
+            # Prefer untried models, then retry an eligible model with smaller input.
+            model=(fresh or available)[0]
+            used.add(model); tries+=1
+            request_prompt=prompt(n) if callable(prompt) else prompt
+            parts=[{'text':request_prompt}]
+            if image: parts.append({'inline_data':{'mime_type':'image/jpeg','data':image.split(',',1)[1]}})
+            try:
+                r=requests.post(f'{base}/{model}:generateContent',headers=headers,
+                    json={'contents':[{'parts':parts}],'generationConfig':{'responseMimeType':'application/json'}},
+                    timeout=(8,min(75,max(5,remaining-8))))
+                if r.status_code in (401,403):
+                    raise ValueError('Gemini authorization failed. Check API key and permissions.')
+                if not r.ok:
+                    failures.append(f'{model}: HTTP {r.status_code}')
+                    if r.status_code==429:
+                        try: delay=float(r.headers.get('Retry-After',60))
+                        except (ValueError,TypeError): delay=60
+                        cooldown[model]=time.monotonic()+max(60,min(900,delay))
+                    elif r.status_code in (500,502,503,504):
+                        cooldown[model]=time.monotonic()+min(30,3*2**tries)
+                    elif r.status_code in (400,404):
+                        cooldown[model]=time.monotonic()+120
+                else:
+                    try:
+                        candidate=r.json()['candidates'][0]
+                        if candidate.get('finishReason','STOP')!='STOP': raise ValueError('Incomplete response')
+                        value=json.loads(''.join(p.get('text','') for p in candidate['content']['parts'] if not p.get('thought')))
+                        if batch:
+                            if not isinstance(value,list) or not 1<=len(value)<=n: raise ValueError('Invalid batch')
+                            for item in value: validate_ai_draft(item)
+                        else: validate_ai_draft(value,bool(image))
+                    except (ValueError,KeyError,IndexError,TypeError,AttributeError):
+                        failures.append(model+': incomplete/invalid JSON')
+                    else:
+                        st.session_state['gemini_last_model']=model
+                        return value
+            except requests.RequestException:
+                failures.append(model+': connection/timeout')
+                cooldown[model]=time.monotonic()+8
+            if deadline-time.monotonic()>15:
+                time.sleep(min(8,2**(tries-1))+random.uniform(0,.4))
+    detail='; '.join(failures) or 'All compatible models are cooling down.'
+    raise GeminiUnavailable('AI temporarily unavailable. Saved questions are safe. Resume later or import the ready-made bank. '+detail)
 
 TOPICS = [('Customer service and attendant behaviour',20),('Public washrooms',10),('PSO Fleet Cards',10),('PSO DigiCash Cards',10),('PSO lubricants',10),('Old printed lubricant price versus revised authorized price',10),('Bank card and digital payment disputes',10),('Queue management',10),('Prohibited loose plastic fuel containers',10),('Wrong fuel dispensing',10),('Suspected water contamination',10),('Fuel theft and short dispensing complaints',10),('Short cash change',10),('Shop Stop complaints',10),('Tyre shop and car wash',10),('Quick oil change',10),('Dealer operational complaints',15),('Outlet staff workplace issues',15)]
 # The agreed distribution totals 200.
@@ -143,31 +189,80 @@ def jpeg_data(raw):
     b=BytesIO(); im.save(b,format='JPEG',quality=82)
     return 'data:image/jpeg;base64,'+base64.b64encode(b.getvalue()).decode()
 
+def save_question_batch(items, approve=False):
+    for item in items: validate_ai_draft(item)
+    return competition_rpc('ccd_admin_questions_batch_v431',{'p_items':items,'p_approve':approve})
+
+def question_import(bank):
+    with st.expander('Option B — Import the ready-made 200-question bank (no Gemini required)',expanded=True):
+        file=st.file_uploader('Choose CCD Pakistan question bank JSON',type=['json'],key='ccd_ready_bank')
+        st.caption('Imports all distinct questions in batches; existing questions and scores are retained. Draft status by default.')
+        approve=st.checkbox('Approve new imported questions for TEST allocation only',key='import_approve')
+        if file and st.button('Import ready-made bank',type='primary'):
+            items=json.loads(file.getvalue())
+            if not isinstance(items,list) or len(items)!=200: raise ValueError('Expected the supplied 200-question JSON array.')
+            for q in items:
+                validate_ai_draft(q)
+                if q.get('bank_topic') not in dict(TOPICS): raise ValueError('Unknown bank topic')
+            if len({q['prompt'].strip().casefold() for q in items})!=200: raise ValueError('Duplicate prompts in import file')
+            inserted=skipped=0; bar=st.progress(0)
+            for offset in range(0,len(items),20):
+                result=save_question_batch(items[offset:offset+20],approve)
+                inserted+=result['inserted']; skipped+=result['skipped']
+                bar.progress(min(1,(offset+20)/len(items)),text=f'{inserted} saved • {skipped} already present')
+            st.success(f'Import finished: {inserted} new, {skipped} already present. Refresh bank to see counts.')
+        drafts=[r['id'] for r in bank['cs'] if not r['approved'] and r['content'].get('bank_topic') in dict(TOPICS)]
+        if drafts:
+            st.info(f'{len(drafts)} tagged question drafts are awaiting approval.')
+            confirmed=st.checkbox('I have checked representative cases and scoring, and authorize bulk TEST approval',key='approve_bank_confirm')
+            if st.button('Approve all tagged question drafts for TEST',disabled=not confirmed):
+                result=competition_rpc('ccd_admin_approve_questions_v431',{'p_ids':drafts})
+                st.success(f"{result} questions approved for TEST. Refresh the bank.")
+        if st.button('Refresh question counts',key='refresh_ready'): st.rerun()
+
 def bulk_tools(bank):
-    with st.expander('Generate & save Pakistan-specific question bank',expanded=True):
-        st.caption('One operation fills topic targets. Saves each batch to the database; rerun to resume. Test approval only.')
-        auto=st.checkbox('Automatically approve generated questions for TEST allocation')
-        if st.button('Generate & Save Question Bank (200)',type='primary'):
-            progress=st.progress(0); status=st.empty()
-            existing=[x['content'] for x in bank['cs']]
-            for topic,target in TOPICS:
-                count=sum(x.get('bank_topic')==topic for x in existing)
-                while count<target:
-                    n=min(8,target-count)
-                    status.write(f'{topic}: {count}/{target}')
-                    prior=[x['prompt'] for x in existing if x.get('bank_topic')==topic]
-                    prompt=f'Generate exactly {n} distinct English scenario questions for Pakistani PSO modern petrol stations, topic {topic}. Include customers, dealers and staff as appropriate; realistic local cash, motorcycle, commercial vehicle and digital payment issues. No invented PSO rules, prices, compensation or card procedures. Prioritize safe verification, respectful complaint resolution and escalation. Return JSON array of objects title,prompt,options (six distinct plausible responses best to worst),marks exactly [100,80,60,40,20,0]. Avoid these existing scenarios: '+json.dumps(prior)
-                    items=gemini_draft(prompt,batch=True); saved=0
-                    for item in items[:n]:
-                        item['bank_topic']=topic
-                        try: competition_rpc('ccd_admin_bulk_save',{'p_game':'cs','p_content':item,'p_image':None,'p_difficulty':None,'p_source':None,'p_approve':auto})
-                        except RuntimeError as e:
-                            if 'Duplicate question' in str(e): continue
-                            raise
-                        existing.append(item); count+=1; saved+=1
-                        progress.progress(min(1,sum(x.get('bank_topic') in dict(TOPICS) for x in existing)/200))
-                    if not saved: raise ValueError('No new distinct questions saved. Resume later.')
-            st.success('Topic targets completed. Refresh to view bank.')
+    with st.expander('Option A — AI generate & save Pakistan-specific question bank',expanded=True):
+        targets=dict(TOPICS)
+        existing=[x['content'] for x in bank['cs']]
+        def counts(): return {t:sum(x.get('bank_topic')==t for x in existing) for t in targets}
+        def completed(): return sum(min(counts()[t],v) for t,v in TOPICS)
+        st.write(f'{completed()} / 200 topic slots filled')
+        st.dataframe([{'Topic':t,'Saved':counts()[t],'Target':v} for t,v in TOPICS],hide_index=True)
+        st.caption('Uses 5 → 3 → 1 adaptive batches, current available Gemini models, and incremental saves. Each run is time-bounded; resume until all targets are filled. Existing questions are not regenerated.')
+        auto=st.checkbox('Automatically approve newly generated questions for TEST allocation',key='ai_approve')
+        if st.button('Generate / Resume Question Bank (200)',type='primary',disabled=completed()>=200):
+            progress=st.progress(completed()/200); status=st.empty()
+            deadline=time.monotonic()+240; added=0; stop=False
+            try:
+                for topic,target in TOPICS:
+                    while counts()[topic]<target:
+                        if deadline-time.monotonic()<25:
+                            stop=True; break
+                        remaining=target-counts()[topic]
+                        status.write(f'{topic}: {counts()[topic]}/{target} • {added} saved this run')
+                        # Limit prompt growth; exact duplicate checks on the server cover the full bank.
+                        prior=[x['prompt'][:180] for x in existing if x.get('bank_topic')==topic][-12:]
+                        def prompt(n):
+                            return f'Generate exactly {n} distinct concise English case-study questions for Pakistani PSO modern petrol stations on {topic}. Include customers, dealers and staff where relevant. Realistic local context and difficult judgment trade-offs. No invented PSO rules, prices, compensation or card procedures. Prioritize safe verification, respect, evidence, privacy and escalation. End each prompt with What will you do? Return only a JSON array with title,prompt,options (six distinct plausible responses ordered best to worst, each at most 35 words),marks exactly [100,80,60,40,20,0]. Avoid these existing scenarios: '+json.dumps(prior)
+                        items=gemini_draft(prompt,batch=True,sizes=[min(remaining,n) for n in (5,3,1)],deadline=deadline)
+                        for item in items: item['bank_topic']=topic
+                        result=save_question_batch(items,auto)
+                        inserted=result['inserted']; added+=inserted
+                        # Server returns the actual rows inserted, not duplicates.
+                        existing.extend(result['saved'])
+                        progress.progress(completed()/200)
+                        if not inserted: raise GeminiUnavailable('No new distinct questions in this batch. Resume later.')
+                    if stop: break
+            except GeminiUnavailable as exc: st.warning(str(exc))
+            except Exception as exc: st.warning('Generation stopped safely: '+str(exc))
+            status.write(f'{added} new questions saved this run.')
+            if completed()>=200: st.success('All 200 topic targets filled.')
+            else: st.info(f'{completed()}/200 topic slots filled. Press Generate / Resume again after refreshing, or use Option B without AI.')
+        if st.button('Rediscover Gemini models',key='rediscover_models'):
+            st.session_state.pop('ccd_model_cache',None)
+            st.session_state.pop('ccd_model_cooldown',None)
+            st.rerun()
+    question_import(bank)
     with st.expander('Bulk upload HSE photographs'):
         files=st.file_uploader('Select multiple authorized photographs',type=['jpg','jpeg','png','webp'],accept_multiple_files=True,key='bulk_hse')
         rights=st.checkbox('I have permission to reuse and send these photographs to AI')
