@@ -7,10 +7,10 @@ import requests
 import streamlit as st
 import pydeck as pdk
 
-st.set_page_config(page_title="CCD | Admin V4.2.1", page_icon="📍", layout="wide", initial_sidebar_state="collapsed")
+st.set_page_config(page_title="CCD | Admin V4.3", page_icon="📍", layout="wide", initial_sidebar_state="collapsed")
 st.markdown('''<style>.block-container{padding-top:1rem;max-width:1450px}h1,h2,h3{color:#084a82}div[data-testid="stMetric"]{border:1px solid #dce6ef;border-radius:12px;padding:12px;background:#f8fbff}div[data-testid="stVerticalBlockBorderWrapper"]{border-radius:12px} .stButton>button[kind="primary"]{background:#00815d;border:0}@media(max-width:700px){.block-container{padding:0.7rem}.stDataFrame{font-size:12px}}</style>''', unsafe_allow_html=True)
 st.title("CUSTOMER CARE DAY")
-st.caption("WE CARE. YOU DRIVE. | Admin Dashboard V4.2.1 | Pakistan Standard Time (PKT)")
+st.caption("WE CARE. YOU DRIVE. | Admin Dashboard V4.3 | Pakistan Standard Time (PKT)")
 
 required = ["SUPABASE_URL", "SUPABASE_SERVICE_ROLE_KEY", "ADMIN_PASSWORD"]
 missing = [key for key in required if not st.secrets.get(key)]
@@ -70,7 +70,7 @@ def validate_ai_draft(value, image=False):
                 raise ValueError('Invalid hazard coordinates or category')
     return value
 
-def gemini_draft(prompt, image=None):
+def gemini_draft(prompt, image=None, batch=False):
     import time
     key=str(st.secrets.get('GEMINI_API_KEY','')).strip()
     if not key: raise ValueError('Add GEMINI_API_KEY to Streamlit Secrets first.')
@@ -120,7 +120,11 @@ def gemini_draft(prompt, image=None):
             candidate=r.json()['candidates'][0]
             if candidate.get('finishReason','STOP')!='STOP': raise ValueError('Incomplete response')
             value=json.loads(''.join(p.get('text','') for p in candidate['content']['parts'] if not p.get('thought')))
-            validate_ai_draft(value,bool(image))
+            
+            if batch:
+                if not isinstance(value,list) or not 1<=len(value)<=10: raise ValueError("Invalid batch")
+                for item in value: validate_ai_draft(item)
+            else: validate_ai_draft(value,bool(image))
         except (ValueError,KeyError,IndexError,TypeError,AttributeError):
             failures.append(model+': invalid or incomplete draft'); continue
         st.session_state['gemini_last_model']=model
@@ -128,6 +132,78 @@ def gemini_draft(prompt, image=None):
         if failures: st.caption('Fallback used: '+'; '.join(failures))
         return value
     raise ValueError('No valid AI draft generated. Existing drafts are unchanged. '+ '; '.join(failures))
+
+TOPICS = [('Customer service and attendant behaviour',20),('Public washrooms',10),('PSO Fleet Cards',10),('PSO DigiCash Cards',10),('PSO lubricants',10),('Old printed lubricant price versus revised authorized price',10),('Bank card and digital payment disputes',10),('Queue management',10),('Prohibited loose plastic fuel containers',10),('Wrong fuel dispensing',10),('Suspected water contamination',10),('Fuel theft and short dispensing complaints',10),('Short cash change',10),('Shop Stop complaints',10),('Tyre shop and car wash',10),('Quick oil change',10),('Dealer operational complaints',15),('Outlet staff workplace issues',15)]
+# The agreed distribution totals 200.
+HAZARD_PROMPT = 'Identify only clearly visible hazards in this photograph. Return JSON array of rows [xmin,ymin,xmax,ymax,description,category,corrective action], normalized coordinates 0 to 1 from top left. Categories: Mechanical, Electrical, Fire and explosion, Trip / fall, Housekeeping, Emergency access, Environmental, Other. No hidden hazards. Maximum 10 rows.'
+
+def jpeg_data(raw):
+    from PIL import Image, ImageOps
+    im=ImageOps.exif_transpose(Image.open(BytesIO(raw))).convert('RGB'); im.thumbnail((1280,1280))
+    b=BytesIO(); im.save(b,format='JPEG',quality=82)
+    return 'data:image/jpeg;base64,'+base64.b64encode(b.getvalue()).decode()
+
+def bulk_tools(bank):
+    with st.expander('Generate & save Pakistan-specific question bank',expanded=True):
+        st.caption('One operation fills topic targets. Saves each batch to the database; rerun to resume. Test approval only.')
+        auto=st.checkbox('Automatically approve generated questions for TEST allocation')
+        if st.button('Generate & Save Question Bank (200)',type='primary'):
+            progress=st.progress(0); status=st.empty()
+            existing=[x['content'] for x in bank['cs']]
+            for topic,target in TOPICS:
+                count=sum(x.get('bank_topic')==topic for x in existing)
+                while count<target:
+                    n=min(8,target-count)
+                    status.write(f'{topic}: {count}/{target}')
+                    prior=[x['prompt'] for x in existing if x.get('bank_topic')==topic]
+                    prompt=f'Generate exactly {n} distinct English scenario questions for Pakistani PSO modern petrol stations, topic {topic}. Include customers, dealers and staff as appropriate; realistic local cash, motorcycle, commercial vehicle and digital payment issues. No invented PSO rules, prices, compensation or card procedures. Prioritize safe verification, respectful complaint resolution and escalation. Return JSON array of objects title,prompt,options (six distinct plausible responses best to worst),marks exactly [100,80,60,40,20,0]. Avoid these existing scenarios: '+json.dumps(prior)
+                    items=gemini_draft(prompt,batch=True); saved=0
+                    for item in items[:n]:
+                        item['bank_topic']=topic
+                        try: competition_rpc('ccd_admin_bulk_save',{'p_game':'cs','p_content':item,'p_image':None,'p_difficulty':None,'p_source':None,'p_approve':auto})
+                        except RuntimeError as e:
+                            if 'Duplicate question' in str(e): continue
+                            raise
+                        existing.append(item); count+=1; saved+=1
+                        progress.progress(min(1,sum(x.get('bank_topic') in dict(TOPICS) for x in existing)/200))
+                    if not saved: raise ValueError('No new distinct questions saved. Resume later.')
+            st.success('Topic targets completed. Refresh to view bank.')
+    with st.expander('Bulk upload HSE photographs'):
+        files=st.file_uploader('Select multiple authorized photographs',type=['jpg','jpeg','png','webp'],accept_multiple_files=True,key='bulk_hse')
+        rights=st.checkbox('I have permission to reuse and send these photographs to AI')
+        if st.button('Analyze and save uploaded photographs',disabled=not rights or not files):
+            for f in files:
+                try:
+                    data=jpeg_data(f.getvalue()); hazards=gemini_draft(HAZARD_PROMPT,data)
+                    if not hazards: raise ValueError('No visible hazards')
+                    competition_rpc('ccd_admin_bulk_save',{'p_game':'hse','p_content':hazards,'p_image':data,'p_difficulty':2,'p_source':'Authorized upload: '+f.name,'p_approve':False}); st.write('Saved draft: '+f.name)
+                except Exception as e: st.warning(f.name+': '+str(e))
+    with st.expander('Internet photo discovery — Openverse'):
+        query=st.text_input('Search licensed photographs','industrial workplace safety hazard')
+        if st.button('Find candidate photographs'):
+            r=requests.get('https://api.openverse.org/v1/images/',params={'q':query,'page_size':20,'license':'cc0,pdm,by'},timeout=25); r.raise_for_status()
+            st.session_state['photo_candidates']=r.json().get('results',[])
+        for item in st.session_state.get('photo_candidates',[]):
+            st.write(item.get('title','Photograph')); st.write(item.get('foreign_landing_url','')); st.caption(str(item.get('license'))+' | '+str(item.get('creator')))
+            if item.get('thumbnail'): st.image(item['thumbnail'],width=180)
+        st.caption('Discovery only: verify rights and branding at the source, then use bulk upload. No automatic internet download or approval in this build.')
+
+def revise_scene(row,raw):
+    if not raw or not raw.startswith('data:image/'): return
+    st.subheader('Add missed hazard / revise mapping')
+    st.caption('Select a location using normalized coordinates (0–100%); AI proposes details. Original historical scene is preserved.')
+    x=st.slider('Horizontal location (%)',0,100,50,key='x'+row['id']); y=st.slider('Vertical location (%)',0,100,50,key='y'+row['id'])
+    from PIL import Image, ImageDraw
+    im=Image.open(BytesIO(base64.b64decode(raw.split(',',1)[1]))).convert('RGB'); d=ImageDraw.Draw(im); px=x*im.width/100; py=y*im.height/100; d.ellipse((px-8,py-8,px+8,py+8),outline='red',width=4); st.image(im)
+    key='revision_'+row['id']
+    if st.button('AI identify selected hazard'):
+        h=gemini_draft(HAZARD_PROMPT+f' Return only one hazard at x={x/100}, y={y/100}; if none visible return [].',raw)
+        if len(h)!=1 or not (h[0][0]<=x/100<=h[0][2] and h[0][1]<=y/100<=h[0][3]): raise ValueError('No valid hazard at selected location')
+        st.session_state[key]=json.dumps(row['hazard_map']+h,indent=2)
+    draft=st.text_area('Revision hazard map',st.session_state.get(key,json.dumps(row['hazard_map'],indent=2)),key=key+str(hash(st.session_state.get(key,''))))
+    if st.button('Save new scene revision'):
+        content=validate_ai_draft(json.loads(draft),True)
+        competition_rpc('ccd_admin_scene_revision',{'p_id':row['id'],'p_content':content}); st.rerun()
 
 def bank_page():
     st.header('Question & Hazard Bank — TEST ONLY')
@@ -137,6 +213,7 @@ def bank_page():
     a,b=st.columns(2)
     a.metric('Approved customer service questions',f"{sum(x['approved'] for x in bank['cs'])} / 200")
     b.metric('Approved HSE scenes',f"{sum(x['approved'] for x in bank['hse'])} / 50")
+    bulk_tools(bank)
     mode=st.radio('Content type',['Customer Service','HSE Hazard'],horizontal=True)
     game='cs' if mode=='Customer Service' else 'hse'
     with st.expander('Create draft',expanded=True):
@@ -185,6 +262,7 @@ def bank_page():
                 x,y,X,Y=h[:4]; draw.rectangle((x*preview.width,y*preview.height,X*preview.width,Y*preview.height),outline='red',width=4); draw.text((x*preview.width,y*preview.height),str(n),fill='yellow',stroke_width=2,stroke_fill='black')
             st.image(preview)
         st.json(row['hazard_map'])
+        revise_scene(row,raw)
     confirmed=st.checkbox('I reviewed the content, scoring and image rights',key='review_'+selected)
     action=st.selectbox('Action',['approve','disable','delete'])
     typed=st.text_input('Type DELETE for permanent deletion') if action=='delete' else ''
