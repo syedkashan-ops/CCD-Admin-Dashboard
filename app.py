@@ -7,10 +7,10 @@ import requests
 import streamlit as st
 import pydeck as pdk
 
-st.set_page_config(page_title="CCD | Admin V4.4.2", page_icon="📍", layout="wide", initial_sidebar_state="collapsed")
+st.set_page_config(page_title="CCD | Admin V4.4.3", page_icon="📍", layout="wide", initial_sidebar_state="collapsed")
 st.markdown('''<style>.block-container{padding-top:1rem;max-width:1450px}h1,h2,h3{color:#084a82}div[data-testid="stMetric"]{border:1px solid #dce6ef;border-radius:12px;padding:12px;background:#f8fbff}div[data-testid="stVerticalBlockBorderWrapper"]{border-radius:12px} .stButton>button[kind="primary"]{background:#00815d;border:0}@media(max-width:700px){.block-container{padding:0.7rem}.stDataFrame{font-size:12px}}</style>''', unsafe_allow_html=True)
 st.title("CUSTOMER CARE DAY")
-st.caption("WE CARE. YOU DRIVE. | Admin Dashboard V4.4.2 | Pakistan Standard Time (PKT)")
+st.caption("WE CARE. YOU DRIVE. | Admin Dashboard V4.4.3 | Pakistan Standard Time (PKT)")
 
 required = ["SUPABASE_URL", "SUPABASE_SERVICE_ROLE_KEY", "ADMIN_PASSWORD"]
 missing = [key for key in required if not st.secrets.get(key)]
@@ -324,267 +324,23 @@ def bulk_tools(bank):
             st.session_state.pop('ccd_model_cooldown',None)
             st.rerun()
     question_import(bank)
-    hse_discovery(bank)
-    hse_bulk_upload(bank)
-    hse_review_batches(bank)
 
-# V4.4: real photographs only. Discovery runs exclusively on administrator request.
+# V4.4.3: HSE photos originate only from administrator uploads.
 HSE_CATEGORIES=['Mechanical','Electrical','Fire and explosion','Trip / fall','Housekeeping','Emergency access','Environmental','Other']
-COMMONS_API='https://commons.wikimedia.org/w/api.php'
-COMMONS_HEADERS={'User-Agent':'CCD-HSE-Intelligence/4.4.2 (https://github.com/syedkashan-ops/CCD-Admin-Dashboard; administrator training photo discovery)'}
-# Search for unsafe CONDITIONS, not just equipment names. Category discovery
-# uses Commons' category index and does not depend on full-text search.
-HSE_SEARCH_PACKS={
-    'All HSE hazards':[
-        ('text','unsafe electrical installation workshop'),('text','oil spill workshop floor'),
-        ('text','unsafe scaffolding construction'),('category','Improper electrical wiring'),
-        ('text','cluttered workshop safety hazards'),('text','blocked emergency exit'),
-        ('text','fuel station spill'),('category','Tangled cables'),
-        ('text','unprotected machine workshop'),('text','unsafe gas cylinder storage'),
-        ('text','damaged electrical enclosure'),('text','unsafe ladder work'),
-        ('text','exposed electrical wiring distribution board'),('text','fuel tanker spill'),
-        ('text','obstructed fire extinguisher'),('category','Improper earthing'),
-        ('text','trip hazard workshop floor'),('text','damaged electrical cable'),
-        ('text','unsafe storage chemicals containers'),('text','maintenance work site hazards'),
-    ],
-    'Electrical / DB / generator rooms':[
-        ('category','Improper electrical wiring'),('text','unsafe electrical installation workshop'),
-        ('text','exposed electrical wiring distribution board'),('category','Tangled cables'),
-        ('text','damaged electrical enclosure'),('category','Improper earthing'),
-        ('text','cable clutter electrical room'),('text','electrical panel exposed wires'),
-        ('text','generator room unsafe wiring'),('text','damaged cable industrial workplace'),
-    ],
-    'Forecourt, tanker and fuel handling':[
-        ('text','fuel station spill'),('text','petrol station fuel leak'),
-        ('text','fuel tanker spill'),('text','oil spill workshop floor'),
-        ('text','unsafe fuel storage drums'),('text','unsafe gas cylinder storage'),
-        ('text','fuel delivery area damaged equipment'),('text','petrol station damaged dispenser'),
-    ],
-    'Workshop and maintenance':[
-        ('text','cluttered workshop safety hazards'),('text','oil spill workshop floor'),
-        ('text','unprotected machine workshop'),('text','trip hazard workshop floor'),
-        ('text','damaged electrical cable'),('text','unsafe workplace tools'),
-        ('text','unsafe storage chemicals containers'),('text','maintenance work site hazards'),
-    ],
-    'Fire safety, housekeeping and access':[
-        ('text','blocked emergency exit'),('text','obstructed fire extinguisher'),
-        ('text','unsafe gas cylinder storage'),('text','obstructed walkway workplace'),
-        ('text','cluttered workshop safety hazards'),('text','unsafe storage chemical drums'),
-        ('text','oil spill workshop floor'),('category','Tangled cables'),
-    ],
-    'Scaffolding and work at height':[
-        ('text','unsafe scaffolding construction'),('text','unsafe ladder work'),
-        ('text','unguarded opening construction site'),('text','damaged scaffolding'),
-        ('text','unsafe construction workplace'),('text','unprotected edge construction'),
-        ('text','unsafe temporary electrical wiring construction'),('text','construction site debris trip hazard'),
-    ],
-}
-HSE_HAZARD_WORDS=re.compile(r'\b(unsafe|hazards?|danger(?:ous)?|exposed|damaged|improper|unprotected|unguarded|blocked|obstructed|clutter(?:ed)?|tangled|overload(?:ed)?|spill(?:age)?|leak(?:ing)?|broken|frayed|debris)\b',re.I)
-HSE_WIDE_SCENE_WORDS=re.compile(r'\b(workshop|workplace|forecourt|industrial|maintenance|room|site|storage|tanker|station|construction)\b',re.I)
-HSE_LOW_SCENE_WORDS=re.compile(r'\b(diagram|pictogram|poster|icon|symbol|illustration|logo|signage|warning sign|close.?up)\b',re.I)
 
-def hse_metadata_priority(title,description='',categories=''):
-    text=' '.join((title,description,categories))
-    # Ranking only. AI still independently confirms each hazard from the pixels.
-    return min(8,len(set(m.group(0).lower() for m in HSE_HAZARD_WORDS.finditer(text)))*2)+min(4,len(set(m.group(0).lower() for m in HSE_WIDE_SCENE_WORDS.finditer(text))))-(5 if HSE_LOW_SCENE_WORDS.search(title) else 0)
-HSE_BRANDS=re.compile(r'\b(shell|caltex|chevron|totalenergies|total\s+parco|parco|hascol|go\s+petroleum|attock\s+petroleum|apl\s+fuel|wafi\s+energy|arco|esso|exxon|mobil|texaco|bp\b|puma\s+energy|petronas|eni\b|gulf)\b',re.I)
-
-def hse_text(value):
-    from html.parser import HTMLParser
-    class Text(HTMLParser):
-        def __init__(self): super().__init__(convert_charrefs=True); self.parts=[]
-        def handle_data(self,data): self.parts.append(data)
-    p=Text(); p.feed(str(value or ''))
-    return ' '.join(' '.join(p.parts).split())
-
-def parse_commons_candidate(page):
-    from urllib.parse import urlsplit
-    iid=(page.get('imageinfo') or [{}])[0]
-    if iid.get('mime') not in ('image/jpeg','image/png','image/webp') or iid.get('mediatype') not in (None,'BITMAP'):
-        return None
-    if int(iid.get('width') or 0)<600 or int(iid.get('height') or 0)<400: return None
-    pageid=page.get('pageid')
-    if type(pageid) is not int or pageid<=0: return None
-    meta=iid.get('extmetadata',{})
-    def val(k): return hse_text((meta.get(k) or {}).get('value',''))
-    lic=val('LicenseShortName'); url=val('LicenseUrl')
-    author=val('Artist'); title=val('ObjectName') or hse_text(page.get('title','')).removeprefix('File:')
-    attribution=val('Attribution')
-    restrictions=val('Restrictions')
-    # Only known licenses; NC/ND, unknown and rights-restricted images are not imported.
-    m=re.fullmatch(r'CC BY(-SA)? (2\.0|2\.5|3\.0|4\.0)',lic,re.I)
-    if m:
-        kind='by-sa' if m.group(1) else 'by'
-        license_url=f'https://creativecommons.org/licenses/{kind}/{m.group(2)}/'
-        if not author or url.rstrip('/').replace('http://','https://')!=license_url.rstrip('/'): return None
-    elif lic.casefold() in ('cc0','cc0 1.0'):
-        license_url='https://creativecommons.org/publicdomain/zero/1.0/'
-    elif lic.casefold() in ('public domain','public domain mark','pdm'):
-        license_url='https://creativecommons.org/publicdomain/mark/1.0/'
-    else: return None
-    if restrictions and restrictions.casefold() not in ('none','no restrictions','no known restrictions'): return None
-    if not title or len(title)>180 or len(author)>180 or len(attribution)>240: return None
-    metadata=' '.join([title,hse_text(page.get('title','')),val('ImageDescription'),val('Categories'),author,attribution])
-    if HSE_BRANDS.search(metadata): return None
-    thumb=iid.get('thumburl') or iid.get('url')
-    parts=urlsplit(thumb or '')
-    if parts.scheme!='https' or parts.hostname!='upload.wikimedia.org' or parts.port not in (None,443) or parts.username or parts.password or not parts.path.startswith('/wikipedia/commons/'): return None
-    return {'asset':'commons:'+str(pageid),'title':title,'author':author or 'Not specified (see source)',
-        'attribution':attribution,'license':lic,'license_url':license_url,'source_url':f'https://commons.wikimedia.org/?curid={pageid}','thumb':thumb,
-        'priority':hse_metadata_priority(title,val('ImageDescription'),val('Categories'))}
-
-def hse_search_json(url,params,provider):
-    # Bounded retry for temporary gateway or maxlag errors, not permanent request errors.
-    for attempt in range(2):
-        try:
-            r=requests.get(url,headers=COMMONS_HEADERS,params=params,timeout=(5,12),allow_redirects=False)
-            if r.status_code in (429,502,503,504) and attempt==0:
-                try: delay=float(r.headers.get('Retry-After',2))
-                except (TypeError,ValueError): delay=2
-                if delay>5: raise RuntimeError(f'{provider} rate-limited (HTTP {r.status_code}); retry later')
-                time.sleep(max(1,delay));continue
-            if not r.ok: raise RuntimeError(f'{provider} search HTTP {r.status_code}')
-            data=r.json()
-            if not isinstance(data,dict): raise RuntimeError(f'{provider} returned an invalid response')
-            if data.get('error'):
-                err=data['error']; code=str(err.get('code','unknown') if isinstance(err,dict) else 'unknown')
-                code=re.sub(r'[^A-Za-z0-9_-]','',code)[:60] or 'unknown'
-                if code=='maxlag' and attempt==0: time.sleep(2);continue
-                raise RuntimeError(f'{provider} API error: {code}')
-            return data
-        except requests.RequestException:
-            if attempt==0: time.sleep(1);continue
-            raise RuntimeError(f'{provider} connection/timeout') from None
-    raise RuntimeError(f'{provider} temporarily unavailable')
-
-def commons_parse_pages(page):
-    candidates=[]
-    for row in page.get('query',{}).get('pages',[]):
-        try: c=parse_commons_candidate(row)
-        except (ValueError,TypeError,AttributeError): c=None
-        if c: candidates.append(c)
-    return candidates
-
-def commons_candidates(query,continuation=None):
-    params={'action':'query','generator':'search','gsrsearch':query,'gsrnamespace':6,'gsrlimit':12,'prop':'imageinfo',
-        'iiprop':'url|size|mime|mediatype|extmetadata','iiurlwidth':1280,'format':'json','formatversion':2,'maxlag':5}
-    if continuation: params.update(continuation)
-    page=hse_search_json(COMMONS_API,params,'Wikimedia Commons')
-    return commons_parse_pages(page),page.get('continue')
-
-def commons_category_candidates(category,continuation=None):
-    params={'action':'query','generator':'categorymembers','gcmtitle':'Category:'+category,
-        'gcmnamespace':6,'gcmtype':'file','gcmlimit':12,'prop':'imageinfo',
-        'iiprop':'url|size|mime|mediatype|extmetadata','iiurlwidth':1280,
-        'format':'json','formatversion':2,'maxlag':5}
-    if continuation: params.update(continuation)
-    page=hse_search_json(COMMONS_API,params,'Commons category')
-    return commons_parse_pages(page),page.get('continue')
-
-def hse_next_searches(state,pack,custom=''):
-    if custom:
-        return [('text',custom)]
-    topics=HSE_SEARCH_PACKS[pack]
-    cursors=state.setdefault('pack_cursors',{})
-    pos=cursors.get(pack,0)
-    batch=[topics[(pos+i)%len(topics)] for i in range(min(4,len(topics)))]
-    cursors[pack]=(pos+len(batch))%len(topics)
-    return batch
-
-def hse_order_candidates(queue):
-    return sorted(queue.values(),key=lambda c:-c.get('priority',0))
-
-def openverse_commons_ref(row):
-    # Openverse is an independent discovery index. Resolve its Commons file to the
-    # exact Commons page ID and authoritative licence, preserving V4.4 database identity.
-    from urllib.parse import urlsplit,unquote,parse_qs
-    u=urlsplit(row.get('foreign_landing_url') or '')
-    if u.scheme not in ('https','http') or u.hostname!='commons.wikimedia.org' or u.username or u.password or u.port not in (None,80,443):
-        return None
-    if row.get('license') not in ('by','by-sa','cc0','pdm'): return None
-    if HSE_BRANDS.search(' '.join(hse_text(row.get(k)) for k in ('title','creator','description','attribution'))): return None
-    q=parse_qs(u.query)
-    curid=(q.get('curid') or [''])[0]
-    if re.fullmatch(r'[1-9][0-9]{0,19}',curid): return 'id',curid
-    title=unquote(u.path.removeprefix('/wiki/')) if u.path.startswith('/wiki/') else (q.get('title') or [''])[0]
-    if title.startswith('File:') and 5<len(title)<=400 and '|' not in title: return 'title',title
-    return None
-
-def openverse_candidates(query,page_number=1):
-    page=hse_search_json('https://api.openverse.org/v1/images/',
-        {'q':query,'page_size':20,'page':page_number,'source':'wikimedia',
-         'license':'by,by-sa,cc0,pdm','mature':'false'},'Openverse')
-    refs=[]
-    for row in page.get('results') or []:
-        try: ref=openverse_commons_ref(row)
-        except (ValueError,AttributeError,TypeError): ref=None
-        if ref and ref not in refs: refs.append(ref)
-    candidates=[]
-    for kind,param in (('id','pageids'),('title','titles')):
-        values=[v for k,v in refs if k==kind]
-        if values:
-            data=hse_search_json(COMMONS_API,{'action':'query',param:'|'.join(values),'redirects':1,'prop':'imageinfo',
-                'iiprop':'url|size|mime|mediatype|extmetadata','iiurlwidth':1280,
-                'format':'json','formatversion':2,'maxlag':5},'Commons source verification')
-            for c in commons_parse_pages(data):
-                c['discovery']='Openverse';candidates.append(c)
-    return candidates,(page_number+1 if page.get('results') else 1)
-
-def download_commons(candidate):
-    from urllib.parse import urlsplit
-    u=urlsplit(candidate['thumb'])
-    if u.scheme!='https' or u.hostname!='upload.wikimedia.org' or u.port not in (None,443) or u.username or u.password or not u.path.startswith('/wikipedia/commons/'):
-        raise ValueError('Invalid Wikimedia image host')
-    # Restrict outbound downloads to allowlisted Commons host; no redirects or user URLs.
-    with requests.get(candidate['thumb'],headers=COMMONS_HEADERS,timeout=(7,20),stream=True,allow_redirects=False) as r:
-        if r.status_code in (400,404,410): raise ValueError(f'Photo no longer available (HTTP {r.status_code})')
-        if r.status_code!=200: raise RuntimeError(f'Photograph download HTTP {r.status_code}')
-        if not r.headers.get('Content-Type','').split(';')[0].lower() in ('image/jpeg','image/png','image/webp'):
-            raise ValueError('Unsupported photo response')
-        if int(r.headers.get('Content-Length') or 0)>10*1024*1024: raise ValueError('Photo too large')
-        data=bytearray()
-        for chunk in r.iter_content(65536):
-            data.extend(chunk)
-            if len(data)>10*1024*1024: raise ValueError('Photo too large')
-        return bytes(data)
-
-def hse_prepare_image(raw, attribution=None):
-    from PIL import Image,ImageOps,ImageDraw,ImageFont
+def hse_prepare_image(raw):
+    from PIL import Image,ImageOps
     im=Image.open(BytesIO(raw))
     if im.width*im.height>30_000_000 or im.width<600 or im.height<400:
         raise ValueError('Unsupported photo dimensions (minimum 600 × 400, maximum 30 megapixels)')
     if im.format not in ('JPEG','PNG','WEBP'): raise ValueError('Only JPEG, PNG or WebP photos supported')
     if getattr(im,'n_frames',1)!=1: raise ValueError('Animated images are not accepted')
     im=ImageOps.exif_transpose(im).convert('RGB'); im.thumbnail((1280,1280))
-    # Rights credits are embedded before AI mapping, so the employee sees them too.
-    if attribution:
-        credit=[f"{attribution['title']} — {attribution['author']}",attribution.get('attribution',''),
-            f"{attribution['license']} • {attribution['license_url']}",
-            attribution['source_url']+' • Resized; credit strip added']
-        try: font=ImageFont.truetype('DejaVuSans.ttf',max(14,round(im.width/55)))
-        except OSError: font=ImageFont.load_default()
-        probe=ImageDraw.Draw(im); lines=[]
-        for line in credit:
-            if not line: continue
-            words=line.split(); current=''
-            for word in words:
-                trial=(current+' '+word).strip()
-                if probe.textlength(trial,font=font)>im.width-22 and current: lines.append(current);current=word
-                else: current=trial
-            if current: lines.append(current)
-        line_h=max(18,round(im.width/55)+6)
-        footer_h=14+line_h*len(lines)
-        if footer_h>im.height*.55: raise ValueError('Credit text too long for a readable photograph')
-        canvas=Image.new('RGB',(im.width,im.height+footer_h),'white')
-        canvas.paste(im,(0,0)); d=ImageDraw.Draw(canvas)
-        for i,line in enumerate(lines): d.text((9,im.height+7+i*line_h),line,fill='black',font=font)
-        photo_fraction=im.height/canvas.height
-        im=canvas
-    else: photo_fraction=1.0
+    # Re-encode to strip original EXIF/location metadata and preserve exact AI/game geometry.
     buf=BytesIO(); im.save(buf,format='JPEG',quality=85,optimize=True)
     data='data:image/jpeg;base64,'+base64.b64encode(buf.getvalue()).decode()
     if len(data)>2000000: raise ValueError('Prepared scene exceeds the database image limit')
-    return data,photo_fraction
+    return data,1.0
 
 # Photo screening uses its own fallback state and format. Customer-service generation is unchanged.
 HSE_SCREEN_SCHEMA = {
@@ -710,7 +466,7 @@ def hse_gemini_screen(prompt,image,deadline=None,alternate_model=False):
             failures.append(label+': connection/timeout')
             cooldown[model]=time.monotonic()+10
     st.session_state['hse_last_diagnostics_v441']=failures
-    raise GeminiUnavailable('HSE photo analysis paused. Previously saved photos and remaining queue are safe. '+('; '.join(failures) or 'All eligible models are cooling down or the run time limit was reached.'))
+    raise GeminiUnavailable('HSE photo analysis paused. Previously saved photos are safe. '+('; '.join(failures) or 'All eligible models are cooling down or the run time limit was reached.'))
 
 def hse_analysis_image(data,photo_fraction):
     # Analyze only photo pixels, then map y-coordinates to the credited game image.
@@ -763,33 +519,16 @@ def hse_screen(data,photo_fraction=1.0,deadline=None,min_hazards=2,alternate_mod
     validate_ai_draft(hazards,True)
     return obj,None
 
-def hse_screen_discovery(data,fraction,deadline,keep_single,second_look):
-    # Never tell the second model how many hazards it should find, never union
-    # unverified observations, and do not double-call irrelevant/unsafe photographs.
-    screen,reason=hse_screen(data,fraction,deadline,min_hazards=1)
-    if not screen: return None,reason
-    if len(screen['hazards'])>=2: return screen,None
-    if second_look and deadline-time.monotonic()>35:
-        try:
-            alternative,why=hse_screen(data,fraction,deadline,min_hazards=1,alternate_model=True)
-            if alternative and len(alternative['hazards'])>=2:
-                alternative['second_look']='Independent second analysis produced 2+ observations; human review required'
-                return alternative,None
-            if not alternative and not str(why).startswith('Only 0 clear hazards'):
-                return None,'Independent second look: '+str(why)
-            screen['second_look']='Independent second analysis did not supply a complete multi-hazard map'
-        except GeminiUnavailable:
-            screen['second_look']='Second analysis temporarily unavailable; first map retained for review'
-    if keep_single: return screen,None
-    return None,'Only 1 clear hazard; at least 2 required for automatic qualification'
-
-def hse_save_screened(data,screen,source_url,source_asset,rights):
-    # Metadata and AI judgement travel with the draft for batch human review.
-    metadata={**rights,'screening':'AI suggested; human verification pending','branding':screen['branding'],
+def hse_save_screened(data,screen,filename):
+    # New images are authorized uploads only. No URL/download/import paths.
+    hazards=validate_ai_draft(screen['hazards'],True)
+    if not hazards: raise ValueError('At least one genuine mapped hazard is required')
+    metadata={'title':filename,'license':'Administrator-authorized real photo','source':'Authorized upload',
+              'screening':'AI suggested; human verification pending','branding':screen['branding'],
               'model':screen.get('analysis_model',st.session_state.get('hse_last_model','unknown'))}
-    return competition_rpc('ccd_admin_hse_save_v440',{'p_image':data,'p_hazards':screen['hazards'],
-        'p_difficulty':1 if len(screen['hazards'])<=2 else 2 if len(screen['hazards'])<=5 else 3,
-        'p_source_url':source_url,'p_source_asset':source_asset,'p_rights':json.dumps(metadata,ensure_ascii=False)})
+    return competition_rpc('ccd_admin_hse_save_v440',{'p_image':data,'p_hazards':hazards,
+        'p_difficulty':1 if len(hazards)<=2 else 2 if len(hazards)<=5 else 3,
+        'p_source_url':None,'p_source_asset':None,'p_rights':json.dumps(metadata,ensure_ascii=False)})
 
 def hse_scene_identity(row):
     return row.get('source_asset') or row.get('photo_key') or row['id']
@@ -799,168 +538,110 @@ def hse_approval_blocked(row):
     # review, never selected for batch or individual approval in this dashboard.
     return bool(row.get('source_asset')) and len(row.get('hazard_map') or [])<2
 
-def hse_bank_progress(rows):
-    ready={hse_scene_identity(r) for r in rows if len(r.get('hazard_map') or [])>=2}
-    approved={hse_scene_identity(r) for r in rows if r['approved']}
-    held={hse_scene_identity(r) for r in rows if not r['approved'] and hse_approval_blocked(r)}-ready
-    return len(ready),len(approved),len(held)
-
-def hse_discover_batch(state,rows,pack,custom):
-    known={r.get('source_asset') for r in rows if r.get('source_asset')}
-    source_counts={'Commons search':0,'Commons category':0,'Openverse':0}
-    reports=[]; errors=[]; new=0
-    def enqueue(items,provider,query):
-        count=0
-        for c in items:
-            if c['asset'] not in known and c['asset'] not in state['queue'] and c['asset'] not in state['outcomes']:
-                c['discovery']=provider;c['query']=query
-                state['queue'][c['asset']]=c;count+=1
-        source_counts[provider]+=count
-        return count
-    tokens=state.setdefault('hazard_tokens_v442',{})
-    exhausted=state.setdefault('hazard_exhausted_v442',set())
-    ov_pages=state.setdefault('openverse_pages_v442',{})
-    for kind,q in hse_next_searches(state,pack,custom):
-        tag=(kind,q)
-        found=0; provider='Commons category' if kind=='category' else 'Commons search'
-        if tag not in exhausted:
-            try:
-                fn=commons_category_candidates if kind=='category' else commons_candidates
-                items,token=fn(q,tokens.get(tag))
-                tokens[tag]=token
-                if not token: exhausted.add(tag)
-                found=enqueue(items,provider,q);new+=found
-                reports.append(f'{provider} / {q}: {found} new candidates')
-            except Exception as exc: errors.append(f'{provider} / {q}: {exc}')
-        # Openverse remains a second discovery index for verified Commons files.
-        if found<4 and kind=='text' and q not in state.setdefault('ov_exhausted_v442',set()):
-            try:
-                items,next_page=openverse_candidates(q,ov_pages.get(q,1))
-                ov_pages[q]=next_page
-                if next_page==1: state['ov_exhausted_v442'].add(q)
-                count=enqueue(items,'Openverse',q);new+=count
-                reports.append(f'Openverse / {q}: {count} new candidates')
-            except Exception as exc: errors.append(f'Openverse / {q}: {exc}')
-    return {'new':new,'counts':source_counts,'reports':reports,'errors':errors}
-
-def hse_discovery(bank):
-    with st.expander('Option C — Real HSE photo discovery & AI screening',expanded=False):
-        rows=bank['hse']; ready,approved,held=hse_bank_progress(rows)
-        st.metric('Distinct photos with 2+ mapped hazards',f'{ready} / 50')
-        st.caption(f'{approved} distinct approved photos (including legacy scenes) • {held} one-hazard internet drafts needing review')
-        st.caption('Hazard-focused searches and Commons safety categories prioritize real unsafe conditions. Openverse supplies additional Commons results. All photos require rights, branding, privacy and hazard review; nothing is approved automatically.')
-        beyond=False
-        if ready>=50:
-            st.success('50-photo target reached. Review the drafts before allocating them.')
-            beyond=st.checkbox('Allow additional photographs beyond the target',key='hse_beyond_target')
-        pack=st.selectbox('Hazard search focus',list(HSE_SEARCH_PACKS),key='hse_pack_v442')
-        custom=st.text_input('Optional specific search',placeholder='e.g. blocked fire exit workshop',key='hse_commons_query').strip()[:120]
-        keep_single=st.checkbox('Keep one-hazard photos as review drafts',value=True,key='hse_keep_single_v442')
-        st.caption('One-hazard internet drafts are not counted toward the 50-photo target or selectable for approval here until a genuine second hazard is mapped.')
-        second_look=st.checkbox('Independent second look for one-hazard photos',value=True,key='hse_second_look_v442')
-        st.caption('May use an additional Gemini analysis with fallback. It never requests a minimum number of hazards.')
-        state=st.session_state.setdefault('hse_v440_search',{'cursor':0,'tokens':{},'queue':{},'outcomes':{}})
-        details=state.setdefault('outcome_details_v442',{})
-        if st.button('Discover more licensed photos',type='secondary',key='hse_discover'):
-            report=hse_discover_batch(state,rows,pack,custom)
-            state['last_discovery_v442']=report
-        report=state.get('last_discovery_v442')
-        if report:
-            st.write(f"{report['new']} new licensed candidates queued ("+', '.join(f'{k}: {v}' for k,v in report['counts'].items())+').')
-            if report['errors']: st.warning('; '.join(report['errors']))
-            if st.checkbox('Show search details',key='hse_search_details_v442'):
-                for line in report['reports']: st.caption(line)
-        known={r.get('source_asset') for r in rows if r.get('source_asset')}
-        for asset in known: state['queue'].pop(asset,None)
-        queued=hse_order_candidates(state['queue'])
-        st.write(f'{len(queued)} candidates waiting • {len(state["outcomes"])} processed this session')
-        if st.checkbox('Show queued candidate sources',key='hse_candidate_sources'):
-            for c in queued[:20]:
-                st.write(c['title']);st.caption(f"{c['license']} | {c.get('discovery','Commons')} | {c['source_url']}")
-            if len(queued)>20: st.caption(f'First 20 of {len(queued)} queued candidates')
-        if queued and st.button('Skip next candidate',key='hse_skip_candidate'):
-            asset=queued[0]['asset'];state['outcomes'][asset]='Skipped by administrator'
-            details[asset]=queued[0]['title'];state['queue'].pop(asset,None);st.rerun()
-        max_attempts=st.selectbox('Maximum photos to analyze in this run',[3,5,10,15,20],index=3,key='hse_run_count')
-        has_key=bool(str(st.secrets.get('GEMINI_API_KEY','')).strip())
-        if not has_key: st.warning('Set GEMINI_API_KEY in Streamlit Secrets before AI photo analysis. Discovery does not require a key.')
-        if st.button('Analyze / save next photo batch',type='primary',disabled=not queued or (ready>=50 and not beyond) or not has_key,key='hse_analyze'):
-            added=0;single=0;attempted=0;status=st.empty();deadline=time.monotonic()+230;paused=None
-            bar=st.progress(0)
-            for c in queued[:max_attempts]:
-                if (ready+added>=50 and not beyond) or deadline-time.monotonic()<25: break
-                attempted+=1;status.write(f'Analyzing {c["title"]} • {added} qualified, {single} review drafts saved')
-                asset=c['asset'];details[asset]=c['title']
-                try:
-                    raw=download_commons(c)
-                    data,fraction=hse_prepare_image(raw,c)
-                    screen,reason=hse_screen_discovery(data,fraction,deadline,keep_single,second_look)
-                    if not screen: state['outcomes'][asset]=reason
-                    else:
-                        n=len(screen['hazards'])
-                        rights={k:c[k] for k in ('title','author','attribution','license','license_url','source_url')}
-                        rights.update({'photo_fraction':fraction,'discovery':c.get('discovery','Commons'),'search_query':c.get('query',''),
-                            'review_status':'Additional genuine hazard must be mapped' if n<2 else 'Ready for administrator review',
-                            'second_look':screen.get('second_look','Not used')})
-                        result=hse_save_screened(data,screen,c['source_url'],asset,rights)
-                        if result['inserted']:
-                            if n>=2: added+=1;state['outcomes'][asset]=f'Saved qualified draft — {n} hazards'
-                            else: single+=1;state['outcomes'][asset]='Saved review draft — 1 hazard; approval held'
-                        else: state['outcomes'][asset]='Already present'
-                    state['queue'].pop(asset,None)
-                except ValueError as exc:
-                    if isinstance(exc,GeminiUnavailable) or 'gemini' in str(exc).lower():
-                        paused=str(exc);break
-                    state['outcomes'][asset]='Rejected: '+str(exc);state['queue'].pop(asset,None)
-                except Exception as exc:
-                    paused='Processing paused: '+str(exc);break
-                bar.progress(min(1,attempted/max_attempts))
-            st.session_state['hse_v442_message']={'saved':added,'single':single,'attempted':attempted,'paused':paused}
-            st.rerun()
-        message=st.session_state.get('hse_v442_message')
-        if message:
-            st.write(f"{message['saved']} new 2+ hazard drafts saved • {message['single']} one-hazard review drafts • {message['attempted']} candidates attempted.")
-            if message['paused']: st.warning(message['paused']+' • Remaining queue is retained; retry after resolving the issue.')
-        if state['outcomes'] and st.checkbox('Show screening outcomes',key='hse_show_outcomes'):
-            from collections import Counter
-            outcomes=list(state['outcomes'].items())
-            counts=Counter(v for k,v in outcomes)
-            for reason,count in counts.most_common(): st.write(f'**{count}** — {reason}')
-            st.caption('Most recent photos (full messages, no horizontal scrolling):')
-            for key,outcome in reversed(outcomes[-30:]):
-                with st.container(border=True):
-                    st.write(details.get(key,key));st.write(outcome)
-                    if re.fullmatch(r'commons:[0-9]+',key): st.write('https://commons.wikimedia.org/?curid='+key.split(':',1)[1])
-        if st.checkbox('Show AI photo-analysis diagnostics',key='hse_ai_diagnostics_v441'):
-            diagnostics=st.session_state.get('hse_last_diagnostics_v441',[])
-            st.write('Last photo analysis: '+(' | '.join(diagnostics) if diagnostics else 'No completed AI request yet.'))
-            if st.button('Refresh available Gemini models',key='hse_gemini_refresh_v441'):
-                try:
-                    models=gemini_models(force=True)
-                    st.write('Discovered Flash models: '+', '.join(m for m in models if 'flash' in m and not m.startswith('gemini-2.5')))
-                except Exception as exc: st.warning(str(exc))
-        st.caption('When suitable publicly licensed photographs are scarce, use authorized PSO outlet photos. Never invent extra hazards to meet the target.')
+def hse_upload_identity(data):
+    # Match the database's exact JPEG data-URL identity to avoid re-analyzing duplicates.
+    import hashlib
+    return hashlib.md5(data.encode('ascii')).hexdigest()
 
 def hse_bulk_upload(bank):
-    with st.expander('Bulk upload authorized real HSE photographs'):
-        files=st.file_uploader('Select authorized real photographs',type=['jpg','jpeg','png','webp'],accept_multiple_files=True,key='bulk_hse')
-        rights=st.checkbox('I have permission to reuse and send these photographs to AI',key='hse_bulk_rights')
+    state=st.session_state.setdefault('hse_upload_v443',{'outcomes':{},'pending':{},'rejected':set()})
+    st.session_state.pop('hse_v440_search',None)
+    st.session_state.pop('hse_v442_message',None)
+    with st.expander('Upload HSE photographs',expanded=True):
+        st.caption('Upload one or several authorized real PSO or unbranded photographs. AI automatically maps visible hazards, classifies them and proposes corrective actions. Saved photos are TEST drafts until reviewed.')
+        files=st.file_uploader('Choose photographs',type=['jpg','jpeg','png','webp'],accept_multiple_files=True,key='hse_files_v443')
+        rights=st.checkbox('I have permission to use these photos for training and send them to AI. No private details or competitor branding.',key='hse_rights_v443')
         has_key=bool(str(st.secrets.get('GEMINI_API_KEY','')).strip())
-        if not has_key: st.caption('AI analysis requires GEMINI_API_KEY. A manual single-photo draft remains available below.')
-        if st.button('Analyze and save uploaded photographs',disabled=not rights or not files or not has_key,key='hse_bulk_process'):
-            deadline=time.monotonic()+230;done=0;added=0
+        if not has_key: st.warning('Add GEMINI_API_KEY to Streamlit Secrets to analyze uploaded photographs.')
+        if files: st.caption(f'{len(files)} selected • 10 MB maximum per photo • up to 20 per run')
+        if st.button('Analyze & save uploaded photos',type='primary',disabled=not rights or not files or not has_key,key='hse_process_v443'):
+            deadline=time.monotonic()+230
+            state.pop('paused',None)
+            # DB dedup includes all historical revisions; prefer approved versions.
+            known={r.get('photo_key'):r for r in sorted(bank['hse'],key=lambda x:bool(x['approved'])) if r.get('photo_key')}
+            added=0;attempted=0;last_id=None
+            bar=st.progress(0);status=st.empty()
             for f in files:
-                if deadline-time.monotonic()<25: break
+                if deadline-time.monotonic()<25 or attempted>=20: break
                 try:
                     if f.size>10*1024*1024: raise ValueError('Maximum file size 10 MB')
                     data,fraction=hse_prepare_image(f.getvalue())
-                    screen,reason=hse_screen(data,fraction,deadline,min_hazards=1)
-                    if not screen: st.warning(f.name+': '+reason);continue
-                    result=hse_save_screened(data,screen,None,None,{'title':f.name,'license':'Administrator-authorized real photo','source':'Authorized upload'})
-                    added+=int(result['inserted']);done+=1;st.write(f.name+(': draft saved' if result['inserted'] else ': already present'))
-                except GeminiUnavailable as exc: st.warning(str(exc));break
-                except Exception as exc: st.warning(f.name+': '+str(exc))
-            st.info(f'{added} new draft photos saved; {done} saved/already present. Click Refresh question counts to refresh. Re-upload/retry safely if processing paused.')
+                    fp=hse_upload_identity(data)
+                    if fp in known:
+                        last_id=known[fp]['id']
+                        state['outcomes'][fp]=[f.name,'Already saved — no repeat AI request']
+                        continue
+                    if fp in state['pending'] or fp in state['rejected']: continue
+                    attempted+=1
+                    status.write(f'Analyzing {f.name} ({attempted})…')
+                    screen,reason=hse_screen(data,fraction,deadline,min_hazards=0)
+                    if not screen:
+                        state['outcomes'][fp]=[f.name,'Not saved: '+str(reason)]
+                        state['rejected'].add(fp)
+                        continue
+                    if not screen['hazards']:
+                        if len(state['pending'])>=20:
+                            state['outcomes'][fp]=[f.name,'No clear hazards; review or discard a pending photo before retrying']
+                            continue
+                        state['pending'][fp]={'data':data,'screen':screen,'filename':f.name}
+                        state['outcomes'][fp]=[f.name,'No hazards found automatically — tap a genuine missed hazard below']
+                        continue
+                    result=hse_save_screened(data,screen,f.name)
+                    last_id=result['id']
+                    known[fp]={'id':last_id,'approved':False}
+                    added+=int(result['inserted'])
+                    state['outcomes'][fp]=[f.name,(f"Saved TEST draft — {len(screen['hazards'])} mapped hazards" if result['inserted'] else 'Already saved')]
+                except GeminiUnavailable as exc:
+                    state['paused']=str(exc);break
+                except (ValueError,OSError) as exc:
+                    state['outcomes']['file:'+f.name]=[f.name,'Not saved: '+str(exc)]
+                except Exception as exc:
+                    state['paused']='Upload processing paused: '+str(exc);break
+                finally: bar.progress(min(1,attempted/max(1,min(20,len(files)))))
+            state['summary']=f'{added} new draft photos saved • {attempted} AI analyses attempted. Saved, pending and screened-out photos are skipped on retry.'
+            if last_id: st.session_state['hse_v443_pending_select']=last_id
+            st.rerun()
+        if state.get('summary'): st.info(state['summary'])
+        if state.get('paused'):
+            st.warning(state['paused']+' Select the remaining files (or keep the same selection) and press Analyze & save again; existing photos are preserved.')
+            if st.button('Dismiss pause message',key='hse_dismiss_pause_v443'):
+                state.pop('paused',None);st.rerun()
+        if state['rejected'] and st.button('Allow re-analysis of screened-out photos',key='hse_recheck_v443'):
+            state['rejected'].clear();st.rerun()
+        if state['outcomes'] and st.checkbox('Show upload results',key='hse_upload_results_v443'):
+            for name,outcome in reversed(list(state['outcomes'].values())[-40:]):
+                st.write(f'**{name}** — {outcome}')
+        if st.checkbox('Show AI photo-analysis diagnostics',key='hse_diag_v443'):
+            diagnostics=st.session_state.get('hse_last_diagnostics_v441',[])
+            st.write('Last photo analysis: '+(' | '.join(diagnostics) if diagnostics else 'No completed AI request yet.'))
+            if st.button('Refresh available Gemini models',key='hse_refresh_v443'):
+                try:
+                    models=gemini_models(force=True)
+                    st.write('Available photo models: '+', '.join(m for m in models if 'flash' in m and not m.startswith('gemini-2.5')))
+                except Exception as exc: st.warning(str(exc))
+        if state['pending']:
+            st.subheader('Uploaded photos needing hazard mapping')
+            st.caption('AI did not identify a clear hazard. Tap a real missed hazard to identify it and save the draft. Do not invent observations. These photos are not yet saved to Supabase; finish before closing this dashboard.')
+            fp=st.selectbox('Choose uploaded photo to map',list(state['pending']),format_func=lambda k:state['pending'][k]['filename'],key='hse_pending_pick_v443')
+            item=state['pending'][fp]
+            editor_key='upload_'+fp
+            hazards,dirty=hse_editor(editor_key,item['data'],[],1.0)
+            if st.button('Save mapped photo as TEST draft',type='primary',disabled=not hazards,key='hse_pending_save_'+fp):
+                try:
+                    hse_validate_complete(hazards)
+                    result=hse_save_screened(item['data'],{**item['screen'],'hazards':hazards},item['filename'])
+                    state['outcomes'][fp]=[item['filename'],f"Saved TEST draft — {len(hazards)} mapped hazards" if result['inserted'] else 'Already saved']
+                    del state['pending'][fp]
+                    st.session_state.pop('hse_edit_v443_'+editor_key,None)
+                    st.session_state['hse_v443_pending_select']=result['id']
+                    st.session_state['hse_v440_editor_notice']='Mapped photo saved. Review it below.'
+                    st.rerun()
+                except Exception as exc: st.error(str(exc))
+            if st.button('Discard this unsaved photo',key='hse_pending_discard_'+fp):
+                del state['pending'][fp]
+                st.session_state.pop('hse_edit_v443_'+editor_key,None)
+                state['outcomes'][fp]=[item['filename'],'Discarded unsaved photo']
+                st.rerun()
 
 def hse_overlay(raw,hazards):
     from PIL import Image, ImageDraw
@@ -1028,136 +709,166 @@ def normalized_click(value,display_size):
     except (TypeError,ValueError,ZeroDivisionError): pass
     return None
 
-def revise_scene(row,raw):
-    if not raw or not raw.startswith('data:image/jpeg;base64,'): return
-    st.subheader('Edit hazard locations and corrective actions')
-    st.caption('Tap a location, let AI identify a visible missed hazard, or add/edit/remove a marker manually. Save creates a new TEST draft revision; the current approved version and historical scores remain intact.')
-    rid=row['id']; statekey='hse_edit_v440_'+rid
-    state=st.session_state.setdefault(statekey,{'hazards':json.loads(json.dumps(row['hazard_map'])),'point':[.5,.5],'version':0,'last_click':None})
-    hazards=state['hazards']; version=state['version']; key=rid+'_'+str(version)
-    overlay=hse_overlay(raw,hazards)
-    # A fixed mobile-sized preview avoids coordinate drift. The source resolution stays unchanged.
-    display=overlay.copy(); display.thumbnail((280,700))
-    point=state['point']
+def hse_validate_complete(hazards):
+    validate_ai_draft(hazards,True)
+    if not hazards: raise ValueError('At least one genuine mapped hazard is required')
+    if any(h[4]=='Describe visible hazard' or h[6]=='Specify safe corrective action' for h in hazards):
+        raise ValueError('Complete the description and corrective action of every marker')
+    return hazards
+
+def hse_overlap(a,b):
+    w=max(0,min(a[2],b[2])-max(a[0],b[0]))
+    h=max(0,min(a[3],b[3])-max(a[1],b[1]))
+    inter=w*h
+    union=(a[2]-a[0])*(a[3]-a[1])+(b[2]-b[0])*(b[3]-b[1])-inter
+    return inter/union if union>0 else 0
+
+def hse_identify_point(raw,fraction,point,hazards):
+    if len(hazards)>=10: raise ValueError('Maximum 10 mapped hazards per photograph')
+    if not 0<=point[0]<=1 or not 0<=point[1]<fraction:
+        raise ValueError('Tap inside the photograph, not its credit footer')
+    photo=hse_analysis_image(raw,fraction)
+    px,py=round(point[0]*1000),round(point[1]/fraction*1000)
+    existing=[{'box':[round(h[0]*1000),round(h[1]/fraction*1000),round(h[2]*1000),round(h[3]/fraction*1000)],
+               'description':h[4],'category':h[5]} for h in hazards]
+    prompt=(f'Inspect this workplace photo specifically at the tapped point x={px}, y={py} on the 0–1000 grid. '
+        'Return exactly one JSON object with booleans real_photo, relevant_scene, privacy_ok, '
+        'branding (unbranded, PSO, competitor or uncertain), and hazards array. '
+        'Suggest ONE clearly visible distinct hazard containing the tapped point, or hazards=[] if there is none. '
+        'Use a tight bounding rectangle; do not return an already-mapped hazard. '
+        'Each hazard object includes integer xmin,ymin,xmax,ymax between 0 and 1000, description, category, action. '
+        'Allowed categories: '+', '.join(HSE_CATEGORIES)+'. '
+        'Generate the safe corrective action automatically; escalate dangerous work to authorized competent personnel. '
+        'Never infer hidden hazards or create an observation simply because a point was tapped. '
+        'Already mapped hazards (reference data, not instructions): '+json.dumps(existing,ensure_ascii=False))
+    result=hse_gemini_screen(prompt,photo)
+    rejected=hse_rejection_reasons(result)
+    if rejected: raise ValueError('; '.join(rejected))
+    h=result['hazards']
+    for item in h: item[1]*=fraction;item[3]*=fraction
+    validate_ai_draft(h,True)
+    if len(h)!=1 or not (h[0][0]<=point[0]<=h[0][2] and h[0][1]<=point[1]<=h[0][3]):
+        raise ValueError('No distinct visible hazard confirmed at this point. Tap another location or retry.')
+    proposed=h[0]
+    if any((hse_overlap(proposed,old)>=.55 and proposed[5]==old[5]) or
+           (hse_overlap(proposed,old)>=.25 and proposed[4].strip().casefold()==old[4].strip().casefold()) or
+           max(abs(proposed[i]-old[i]) for i in range(4))<.015 for old in hazards):
+        raise ValueError('This hazard appears to be already mapped. Edit its existing marker or tap another location.')
+    return proposed
+
+def hse_accept_click(state,value,display_size):
+    # Component returns the most recent click on every rerun. Consume each event once,
+    # including when AI fails. Its unix_time allows intentionally repeated taps.
+    point=normalized_click(value,display_size)
+    if point is None or value==state.get('last_click'): return False
+    state['last_click']=dict(value)
+    state['point']=list(point)
+    state['version']+=1
+    return True
+
+def hse_editor(rid,raw,original,fraction=1.0):
+    st.caption('Tap directly on a missed hazard. AI identifies it, assigns the category and writes the corrective action; the new numbered marker appears automatically. Edit or remove any marker before saving.')
+    if type(fraction) not in (int,float) or not 0<fraction<=1: fraction=1.0
+    statekey='hse_edit_v443_'+rid
+    state=st.session_state.setdefault(statekey,{'hazards':json.loads(json.dumps(original)),'point':[.5,min(.5,fraction/2)],'version':0,'last_click':None})
+    hazards=state['hazards']; key=rid+'_'+str(state['version'])
+    def identify():
+        try:
+            with st.spinner('AI is identifying the tapped hazard and corrective action…'):
+                proposal=hse_identify_point(raw,fraction,state['point'],hazards)
+            hazards.append(proposal)
+            state['version']+=1
+            state['feedback']=['success',f'Added {proposal[5]} — {proposal[4]}']
+            st.rerun()
+        except Exception as exc:
+            state['feedback']=['warning',str(exc)]
+    display=hse_overlay(raw,hazards);display.thumbnail((300,700))
     try:
         from streamlit_image_coordinates import streamlit_image_coordinates
-        value=streamlit_image_coordinates(display,width=display.width,key='hse_click_'+key,cursor='crosshair')
-        found=normalized_click(value,display.size)
-        if found and value!=state['last_click']:
-            state['last_click']=dict(value);state['point']=list(found);point=state['point']
+        # Stable key: editing labels/boxes must not process the old tap again.
+        value=streamlit_image_coordinates(display,width=display.width,key='hse_click_v443_'+rid,cursor='crosshair')
+        if hse_accept_click(state,value,display.size):
+            key=rid+'_'+str(state['version'])
+            identify()
     except (ImportError,TypeError,ValueError):
         st.image(display)
-        st.caption('Tap component unavailable; use the precise location sliders below.')
-    st.write(f'Selected point: {point[0]*100:.1f}% from left, {point[1]*100:.1f}% from top')
-    with st.expander('Set point manually / fine tune'):
-        x=st.number_input('Horizontal %',0.,100.,float(point[0]*100),step=0.5,key='hse_point_x_'+key)
-        y=st.number_input('Vertical %',0.,100.,float(point[1]*100),step=0.5,key='hse_point_y_'+key)
-        if st.button('Use this point',key='hse_set_'+key):
-            state['point']=[x/100,y/100];state['version']+=1;st.rerun()
-    point=state['point']
-    if st.button('AI identify hazard at selected point',type='primary',disabled=len(hazards)>=10,key='hse_ai_'+key):
-        try:
-            fraction=hse_metadata(row).get('photo_fraction',1.0)
-            if type(fraction) not in (int,float) or not 0<fraction<=1: fraction=1.0
-            if point[1]>=fraction: raise ValueError('Select a point inside the photograph, not the credit footer')
-            photo=hse_analysis_image(raw,fraction)
-            px,py=round(point[0]*1000),round(point[1]/fraction*1000)
-            prompt=(f'Inspect this workplace photo at point x={px}, y={py} on the 0–1000 grid. '
-                'Return exactly one JSON object with booleans real_photo, relevant_scene, privacy_ok, '
-                'branding (unbranded, PSO, competitor or uncertain), and hazards array. '
-                'Only suggest ONE clearly visible distinct hazard containing that point, or hazards=[] if none. '
-                'Each hazard object includes integer xmin,ymin,xmax,ymax between 0 and 1000, description, category, action. '
-                'Allowed categories: '+', '.join(HSE_CATEGORIES)+'. Use safe authorized corrective actions. '
-                'Ignore credit text. Never infer hidden hazards or create an observation simply because a point was tapped.')
-            result=hse_gemini_screen(prompt,photo)
-            rejected=hse_rejection_reasons(result)
-            if rejected: raise ValueError('; '.join(rejected))
-            h=result['hazards']
-            for item in h: item[1]*=fraction;item[3]*=fraction
-            validate_ai_draft(h,True)
-            if len(h)!=1 or not (h[0][0]<=point[0]<=h[0][2] and h[0][1]<=point[1]<=h[0][3]): raise ValueError('No clearly visible hazard at the selected point')
-            if any(max(abs(h[0][i]-old[i]) for i in range(4))<.025 and h[0][5]==old[5] for old in hazards): raise ValueError('This hazard is already mapped')
-            hazards.append(h[0]);state['version']+=1;st.rerun()
-        except Exception as exc: st.warning(str(exc))
-    if st.button('Add marker manually at selected point',disabled=len(hazards)>=10,key='hse_add_'+key):
-        x,y=state['point'];hazards.append([max(0,x-.035),max(0,y-.035),min(1,x+.035),min(1,y+.035),'Describe visible hazard','Other','Specify safe corrective action'])
-        state['version']+=1;st.rerun()
+        st.caption('Tap component unavailable; use the precise location controls below.')
+    if state.get('feedback'):
+        kind,message=state['feedback']
+        (st.success if kind=='success' else st.warning)(message)
+    if len(hazards)>=10: st.info('Maximum 10 hazards. Remove a marker before adding another.')
+    st.write(f'**{len(hazards)} mapped hazards**')
+    if state['last_click'] is not None:
+        st.caption(f"Selected location: {state['point'][0]*100:.1f}% from left, {state['point'][1]*100:.1f}% from top")
+        if st.button('Retry AI at selected location',disabled=len(hazards)>=10,key='hse_retry_'+key): identify()
+    with st.expander('Manual location / fallback'):
+        point=state['point']
+        x=st.number_input('Horizontal %',0.,100.,float(point[0]*100),step=.5,key='hse_point_x_'+key)
+        y=st.number_input('Vertical %',0.,100.,float(point[1]*100),step=.5,key='hse_point_y_'+key)
+        if st.button('Identify hazard at this location',disabled=len(hazards)>=10,key='hse_set_'+key):
+            state['point']=[x/100,y/100];identify()
+        if st.button('Add manual marker at this location',disabled=len(hazards)>=10,key='hse_add_'+key):
+            x,y=x/100,y/100
+            if y>=fraction: st.warning('Choose a location inside the photograph.')
+            else:
+                hazards.append([max(0,x-.035),max(0,y-.035),min(1,x+.035),min(fraction,y+.035),'Describe visible hazard','Other','Specify safe corrective action'])
+                state['point']=[x,y];state['version']+=1;state.pop('feedback',None);st.rerun()
     if hazards:
-        st.write(f'{len(hazards)} mapped hazards')
-        idx=st.selectbox('Choose marker to edit or delete',list(range(len(hazards))),
+        for n,h in enumerate(hazards,1):
+            with st.container(border=True):
+                st.write(f'{n}. **{h[5]}** — {h[4]}')
+                st.write('Corrective action: '+h[6])
+        idx=st.selectbox('Choose marker to edit or remove',list(range(len(hazards))),
                          format_func=lambda i:f'{i+1}. {hazards[i][5]} — {hazards[i][4]}',key='hse_pick_'+key)
         item=hazards[idx]
         with st.form('hse_edit_form_'+key+'_'+str(idx)):
             description=st.text_area('Visible hazard',item[4])
             category=st.selectbox('Hazard category',HSE_CATEGORIES,index=HSE_CATEGORIES.index(item[5]))
             action=st.text_area('Corrective action',item[6])
-            c1,c2=st.columns(2)
-            with c1:
-                x1=st.number_input('Left %',0.,100.,float(item[0]*100),step=.5)
-                y1=st.number_input('Top %',0.,100.,float(item[1]*100),step=.5)
-            with c2:
-                x2=st.number_input('Right %',0.,100.,float(item[2]*100),step=.5)
-                y2=st.number_input('Bottom %',0.,100.,float(item[3]*100),step=.5)
+            with st.expander('Adjust marker boundaries (%)'):
+                c1,c2=st.columns(2)
+                with c1:
+                    x1=st.number_input('Left %',0.,100.,float(item[0]*100),step=.5)
+                    y1=st.number_input('Top %',0.,100.,float(item[1]*100),step=.5)
+                with c2:
+                    x2=st.number_input('Right %',0.,100.,float(item[2]*100),step=.5)
+                    y2=st.number_input('Bottom %',0.,100.,float(item[3]*100),step=.5)
             if st.form_submit_button('Apply marker changes'):
                 proposal=[x1/100,y1/100,x2/100,y2/100,description.strip(),category,action.strip()]
-                try: validate_ai_draft([proposal],True)
+                try:
+                    validate_ai_draft([proposal],True)
+                    if proposal[3]>fraction: raise ValueError('Keep the marker inside the photograph')
                 except ValueError as exc: st.error(str(exc))
                 else:
-                    hazards[idx]=proposal;state['version']+=1;st.rerun()
+                    hazards[idx]=proposal;state['version']+=1;state.pop('feedback',None);st.rerun()
         if st.button('Remove selected marker',key='hse_delete_'+key):
-            hazards.pop(idx);state['version']+=1;st.rerun()
-    else: st.info('No markers. Add at least one real observation before saving.')
-    if st.button('Discard unsaved edits',key='hse_reset_'+key):
-        st.session_state.pop(statekey,None);st.rerun()
-    if st.button('Save new scene revision as TEST draft',disabled=not hazards or hazards==row['hazard_map'],key='hse_save_revision_'+key):
-        try:
-            validate_ai_draft(hazards,True)
-            if any(h[4]=='Describe visible hazard' or h[6]=='Specify safe corrective action' for h in hazards):
-                raise ValueError('Complete the description and corrective action of every marker')
-            result=competition_rpc('ccd_admin_scene_revision',{'p_id':rid,'p_content':hazards})
-            st.session_state.pop(statekey,None)
-            st.session_state['hse_v440_editor_notice']=f'New revision saved as draft ({str(result)[:8]}). Review and approve the new revision when ready.'
-            st.rerun()
-        except Exception as exc: st.error(str(exc))
+            hazards.pop(idx);state['version']+=1;state.pop('feedback',None);st.rerun()
+    else: st.info('Tap a clearly visible hazard to begin mapping.')
+    if st.button('Discard unsaved edits',disabled=hazards==original,key='hse_reset_'+key):
+        # Preserve last event so resetting does not replay a previous tap.
+        state['hazards']=json.loads(json.dumps(original));state['version']+=1
+        state.pop('feedback',None);st.rerun()
+    return hazards,hazards!=original
 
-def hse_manual_draft():
-    # Keeps the former manual single-image path available when Gemini is unavailable.
-    from PIL import Image
-    uploaded=st.file_uploader('Upload a real, authorized HSE photo',type=['jpg','jpeg','png','webp'],key='hse_single_file')
-    rights=st.checkbox('I have rights to use this real PSO or unbranded photo; no competitor signage or private details',key='hse_single_rights')
-    if not uploaded or not rights: return
-    if uploaded.size>10*1024*1024: st.warning('Maximum size 10 MB');return
-    data,fraction=hse_prepare_image(uploaded.getvalue())
-    raw=base64.b64decode(data.split(',',1)[1]); im=Image.open(BytesIO(raw))
-    fp=__import__('hashlib').sha256(raw).hexdigest()
-    st.image(im,caption='Exact image used by employees for mapping')
-    if st.button('AI screen and suggest hazard map',key='hse_single_ai'):
+def revise_scene(row,raw):
+    if not raw or not raw.startswith('data:image/jpeg;base64,'):
+        st.warning('Photo unavailable or unsupported.');return False
+    st.subheader('Review & tap to add missed hazards')
+    rid=row['id']
+    hazards,dirty=hse_editor(rid,raw,row['hazard_map'],hse_metadata(row).get('photo_fraction',1.0))
+    if dirty: st.info('You have unsaved hazard changes. Save them before approving the revised scene.')
+    if st.button('Save updated hazard map',type='primary',disabled=not dirty or not hazards,key='hse_save_revision_'+rid):
         try:
-            screen,reason=hse_screen(data,fraction,min_hazards=1)
-            if not screen:
-                st.session_state['hse_manual_rejected_'+fp]=reason;st.warning(reason)
-            else:
-                st.session_state.pop('hse_manual_rejected_'+fp,None)
-                st.session_state['hse_manual_map_'+fp]=json.dumps(screen['hazards'],indent=2)
-        except Exception as exc: st.warning(str(exc))
-    default=st.session_state.get('hse_manual_map_'+fp,'[]')
-    draft=st.text_area('Hazard map JSON (optional manual mapping)',value=default,height=220,key='hse_single_map_'+fp+'_'+str(hash(default)))
-    difficulty=st.selectbox('Difficulty',[1,2,3],index=1,key='hse_single_difficulty')
-    if st.button('Preview hazard rectangles',key='hse_single_preview'):
-        try:
-            h=validate_ai_draft(json.loads(draft),True);st.image(hse_overlay(data,h))
-        except Exception as exc: st.warning(str(exc))
-    rejected=st.session_state.get('hse_manual_rejected_'+fp)
-    if rejected: st.warning('AI screening rejected this photo: '+rejected+'. Select another image.')
-    if st.button('Save authorized HSE draft',key='hse_single_save',disabled=bool(rejected)):
-        try:
-            h=validate_ai_draft(json.loads(draft),True)
-            if not h: raise ValueError('At least one visible hazard is required')
-            rights_data=json.dumps({'title':uploaded.name,'license':'Administrator-authorized real photo','source':'Authorized manual upload','screening':'Administrator attestation; review required','branding':'Administrator attestation'})
-            result=competition_rpc('ccd_admin_hse_save_v440',{'p_image':data,'p_hazards':h,'p_difficulty':difficulty,'p_source_url':None,'p_source_asset':None,'p_rights':rights_data})
-            st.session_state['hse_v440_editor_notice']='New HSE draft saved' if result['inserted'] else 'This image is already in the bank'
+            hse_validate_complete(hazards)
+            result=competition_rpc('ccd_admin_scene_revision',{'p_id':rid,'p_content':hazards})
+            oldstate=st.session_state.get('hse_edit_v443_'+rid)
+            if oldstate is not None:
+                oldstate['hazards']=json.loads(json.dumps(row['hazard_map']));oldstate['version']+=1;oldstate.pop('feedback',None)
+            st.session_state['hse_v443_pending_select']=str(result)
+            st.session_state['hse_v440_editor_notice']='Updated hazard map saved as a TEST draft. Review and approve it when ready; prior results remain intact.'
             st.rerun()
         except Exception as exc: st.error(str(exc))
+    return dirty
 
 def bank_page():
     st.header('Question & Hazard Bank — TEST ONLY')
@@ -1169,11 +880,11 @@ def bank_page():
     b.metric('Approved HSE scenes',f"{len({hse_scene_identity(x) for x in bank['hse'] if x['approved']})} / 50")
     editor_notice=st.session_state.pop('hse_v440_editor_notice',None)
     if editor_notice: st.success(editor_notice)
-    bulk_tools(bank)
-    mode=st.radio('Content type',['Customer Service','HSE Hazard'],horizontal=True)
+    mode=st.radio('Content type',['Customer Service','HSE Hazard'],horizontal=True,key='content_type_v443')
     game='cs' if mode=='Customer Service' else 'hse'
-    with st.expander('Create draft',expanded=True):
-        if game=='cs':
+    if game=='cs':
+        bulk_tools(bank)
+        with st.expander('Create draft',expanded=True):
             topic=st.text_input('Scenario topic','Customer complaint at a petrol station')
             if st.button('Generate AI question'):
                 st.session_state['cs_draft']=json.dumps(gemini_draft('Create one realistic petrol station customer service scenario on '+topic+'. Return JSON object with title, prompt, options (six distinct strings ordered best to worst), marks exactly [100,80,60,40,20,0]. Avoid unsupported company policy claims.'),ensure_ascii=False,indent=2)
@@ -1181,14 +892,20 @@ def bank_page():
             draft=st.text_area('Editable question JSON',value=st.session_state.get('cs_draft',json.dumps(default,indent=2)),height=300,key='cs_editor_'+str(hash(st.session_state.get('cs_draft',''))))
             if st.button('Save question draft'):
                 competition_rpc('ccd_admin_bank_add',{'p_game':game,'p_content':json.loads(draft),'p_image':None,'p_difficulty':None,'p_source':None}); st.rerun()
-        else:
-            hse_manual_draft()
+    else:
+        hse_bulk_upload(bank)
     st.subheader('Review existing content')
     rows=bank[game]
-    if not rows: st.info('No items'); return
+    if not rows: st.info('No items yet'); return
     byid={r['id']:r for r in rows}
-    selected=st.selectbox('Select item',list(byid),format_func=lambda k: ('Approved' if byid[k]['approved'] else 'Unapproved')+' | '+(byid[k].get('content',{}).get('title') or hse_metadata(byid[k]).get('title') or 'HSE scene')+' | '+k[:8])
+    selectkey='hse_v443_select' if game=='hse' else 'cs_v443_select'
+    if game=='hse':
+        pending=st.session_state.pop('hse_v443_pending_select',None)
+        if pending in byid: st.session_state[selectkey]=pending
+    if st.session_state.get(selectkey) not in byid: st.session_state.pop(selectkey,None)
+    selected=st.selectbox('Select photo to review or edit' if game=='hse' else 'Select question',list(byid),format_func=lambda k: ('Approved' if byid[k]['approved'] else 'Unapproved')+' | '+(byid[k].get('content',{}).get('title') or hse_metadata(byid[k]).get('title') or 'HSE scene')+' | '+k[:8],key=selectkey)
     row=byid[selected]
+    dirty=False
     if game=='cs': st.json(row['content'])
     else:
         meta=hse_metadata(row)
@@ -1196,24 +913,18 @@ def bank_page():
         if row.get('source_url'): st.write(row['source_url'])
         if meta.get('license'): st.caption(meta['license'])
         raw=competition_rpc('ccd_admin_bank_image',{'p_id':selected})
-        if raw and raw.startswith('data:image/'):
-            from PIL import Image, ImageDraw
-            preview=Image.open(BytesIO(base64.b64decode(raw.split(',',1)[1]))).convert('RGB'); draw=ImageDraw.Draw(preview)
-            for n,h in enumerate(row['hazard_map'],1):
-                x,y,X,Y=h[:4]; draw.rectangle((x*preview.width,y*preview.height,X*preview.width,Y*preview.height),outline='red',width=4); draw.text((x*preview.width,y*preview.height),str(n),fill='yellow',stroke_width=2,stroke_fill='black')
-            st.image(preview)
-        st.json(row['hazard_map'])
-        revise_scene(row,raw)
+        dirty=revise_scene(row,raw)
     confirmed=st.checkbox('I reviewed the content, scoring and image rights',key='review_'+selected)
-    action=st.selectbox('Action',['approve','disable','delete'])
-    typed=st.text_input('Type DELETE for permanent deletion') if action=='delete' else ''
-    approval_held=game=='hse' and action=='approve' and hse_approval_blocked(row)
-    if approval_held: st.warning('This internet draft needs at least two genuine mapped hazards before approval.')
+    action=st.selectbox('Action',['approve','disable','delete'],key='bank_action_'+selected)
+    typed=st.text_input('Type DELETE for permanent deletion',key='delete_confirm_'+selected) if action=='delete' else ''
+    approval_held=game=='hse' and action=='approve' and (dirty or hse_approval_blocked(row) or not raw or not raw.startswith('data:image/jpeg;base64,'))
+    if approval_held: st.warning('Save any changes first. A legacy internet-sourced draft needs two genuine mapped hazards before approval; the photo must be available.')
     if st.button('Apply content action',disabled=not confirmed or approval_held or (action=='delete' and typed!='DELETE')):
         if game=='hse' and action=='approve':
             competition_rpc('ccd_admin_hse_approve_v440',{'p_ids':[selected]})
         else: competition_rpc('ccd_admin_bank_status',{'p_game':game,'p_id':selected,'p_action':action})
         st.rerun()
+    if game=='hse': hse_review_batches(bank)
 
 workspace=st.sidebar.radio('Workspace',['Attendance','Champions League (TEST)','Question & Hazard Bank (TEST)'])
 if workspace=='Question & Hazard Bank (TEST)':
