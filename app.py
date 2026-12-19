@@ -7,10 +7,10 @@ import requests
 import streamlit as st
 import pydeck as pdk
 
-st.set_page_config(page_title="CCD | Admin V4.4.4", page_icon="📍", layout="wide", initial_sidebar_state="collapsed")
+st.set_page_config(page_title="CCD | Admin V4.4.6", page_icon="📍", layout="wide", initial_sidebar_state="collapsed")
 st.markdown('''<style>.block-container{padding-top:1rem;max-width:1450px}h1,h2,h3{color:#084a82}div[data-testid="stMetric"]{border:1px solid #dce6ef;border-radius:12px;padding:12px;background:#f8fbff}div[data-testid="stVerticalBlockBorderWrapper"]{border-radius:12px} .stButton>button[kind="primary"]{background:#00815d;border:0}@media(max-width:700px){.block-container{padding:0.7rem}.stDataFrame{font-size:12px}}</style>''', unsafe_allow_html=True)
 st.title("CUSTOMER CARE DAY")
-st.caption("WE CARE. YOU DRIVE. | Admin Dashboard V4.4.4 | Pakistan Standard Time (PKT)")
+st.caption("WE CARE. YOU DRIVE. | Admin Dashboard V4.4.6 | Pakistan Standard Time (PKT)")
 
 required = ["SUPABASE_URL", "SUPABASE_SERVICE_ROLE_KEY", "ADMIN_PASSWORD"]
 missing = [key for key in required if not st.secrets.get(key)]
@@ -54,6 +54,8 @@ def competition_rpc(name, payload):
 
 import json, base64, re, time, random
 
+MAX_HSE_HAZARDS = 30
+
 def validate_ai_draft(value, image=False):
     def nonempty(v): return isinstance(v,str) and bool(v.strip())
     if not image:
@@ -64,7 +66,7 @@ def validate_ai_draft(value, image=False):
             raise ValueError('Invalid options or marks')
     else:
         categories={'Mechanical','Electrical','Fire and explosion','Trip / fall','Housekeeping','Emergency access','Environmental','Other'}
-        if not isinstance(value,list) or len(value)>10: raise ValueError('Invalid hazard list')
+        if not isinstance(value,list) or len(value)>MAX_HSE_HAZARDS: raise ValueError('Invalid hazard list')
         for h in value:
             if not isinstance(h,list) or len(h)!=7 or not all(type(v) in (int,float) for v in h[:4]) or not (0<=h[0]<h[2]<=1 and 0<=h[1]<h[3]<=1) or not all(nonempty(v) for v in h[4:]) or h[5] not in categories:
                 raise ValueError('Invalid hazard coordinates or category')
@@ -182,7 +184,7 @@ def gemini_draft(prompt, image=None, batch=False, sizes=None, deadline=None, val
 
 TOPICS = [('Customer service and attendant behaviour',20),('Public washrooms',10),('PSO Fleet Cards',10),('PSO DigiCash Cards',10),('PSO lubricants',10),('Old printed lubricant price versus revised authorized price',10),('Bank card and digital payment disputes',10),('Queue management',10),('Prohibited loose plastic fuel containers',10),('Wrong fuel dispensing',10),('Suspected water contamination',10),('Fuel theft and short dispensing complaints',10),('Short cash change',10),('Shop Stop complaints',10),('Tyre shop and car wash',10),('Quick oil change',10),('Dealer operational complaints',15),('Outlet staff workplace issues',15)]
 # The agreed distribution totals 200.
-HAZARD_PROMPT = 'Identify only clearly visible hazards in this photograph. Return JSON array of rows [xmin,ymin,xmax,ymax,description,category,corrective action], normalized coordinates 0 to 1 from top left. Categories: Mechanical, Electrical, Fire and explosion, Trip / fall, Housekeeping, Emergency access, Environmental, Other. No hidden hazards. Maximum 10 rows.'
+HAZARD_PROMPT = 'Identify only clearly visible hazards in this photograph. Return JSON array of rows [xmin,ymin,xmax,ymax,description,category,corrective action], normalized coordinates 0 to 1 from top left. Categories: Mechanical, Electrical, Fire and explosion, Trip / fall, Housekeeping, Emergency access, Environmental, Other. No hidden hazards. Maximum 30 rows.'
 
 def jpeg_data(raw):
     from PIL import Image, ImageOps
@@ -349,7 +351,7 @@ HSE_SCREEN_SCHEMA = {
         'real_photo':{'type':'BOOLEAN'},'relevant_scene':{'type':'BOOLEAN'},
         'privacy_ok':{'type':'BOOLEAN'},
         'branding':{'type':'STRING','enum':['unbranded','PSO','competitor','uncertain']},
-        'hazards':{'type':'ARRAY','maxItems':10,'items':{
+        'hazards':{'type':'ARRAY','maxItems':MAX_HSE_HAZARDS,'items':{
             'type':'OBJECT','properties':{
                 **{k:{'type':'INTEGER','minimum':0,'maximum':1000} for k in ('xmin','ymin','xmax','ymax')},
                 'description':{'type':'STRING'},'category':{'type':'STRING','enum':HSE_CATEGORIES},
@@ -362,7 +364,7 @@ def validate_hse_screen(obj):
     if not isinstance(obj,dict) or any(type(obj.get(k)) is not bool for k in ('real_photo','relevant_scene','privacy_ok')) or obj.get('branding') not in ('unbranded','PSO','competitor','uncertain'):
         raise ValueError('Missing or invalid photo screening fields')
     rows=obj.get('hazards')
-    if not isinstance(rows,list) or len(rows)>10: raise ValueError('Missing or invalid hazard list')
+    if not isinstance(rows,list) or len(rows)>MAX_HSE_HAZARDS: raise ValueError('Missing or invalid hazard list')
     hazards=[]
     for row in rows:
         if not isinstance(row,dict): raise ValueError('Hazard must be a named object')
@@ -501,9 +503,9 @@ def hse_screen(data,photo_fraction=1.0,deadline=None,min_hazards=2,alternate_mod
       'Inspect the full photo systematically: floor and paths, equipment, cables and panels, storage, fire access, height/edge protection, and visible work activity. '
       'Look at the entire scene, including background and smaller visible details, not just its central subject. Consider obstructions, unnecessary materials and clearly poor housekeeping; never assume a safety cone is unnecessary merely because it is present. '
       'Only clearly visible hazards, no assumptions about hidden wiring, live electricity, chemical contents, fuel leaks or missing permits. '
-      'Do not invent hazards or duplicate observations. Use tight boxes. For each action, use concise safe corrective actions under authorized procedures; '
+      'Do not invent hazards or duplicate observations. Draw one tight box around the full extent of each distinct hazard; an extended wire or cable is one hazard, not separate segments. For each action, use concise safe corrective actions under authorized procedures; '
       'escalate to competent personnel, never instruct untrained people to touch exposed wiring or hazardous equipment. '
-      'Maximum 10 hazards; if unsafe or no clear hazards return an empty hazards array. No prose outside JSON.'
+      'Maximum 30 distinct hazards; if unsafe or no clear hazards return an empty hazards array. No prose outside JSON.'
     )
     if alternate_model: prompt+=' Make an independent visual inspection. If something is not clearly supported by the photograph, omit it.'
     try: obj=hse_gemini_screen(prompt,analysis_data,deadline,alternate_model=alternate_model)
@@ -724,7 +726,7 @@ def hse_overlap(a,b):
     return inter/union if union>0 else 0
 
 def hse_identify_point(raw,fraction,point,hazards):
-    if len(hazards)>=10: raise ValueError('Maximum 10 mapped hazards per photograph')
+    if len(hazards)>=MAX_HSE_HAZARDS: raise ValueError('Maximum 30 mapped hazards per photograph')
     if not 0<=point[0]<=1 or not 0<=point[1]<fraction:
         raise ValueError('Tap inside the photograph, not its credit footer')
     photo=hse_analysis_image(raw,fraction)
@@ -735,7 +737,7 @@ def hse_identify_point(raw,fraction,point,hazards):
         'Return exactly one JSON object with booleans real_photo, relevant_scene, privacy_ok, '
         'branding (unbranded, PSO, competitor or uncertain), and hazards array. '
         'Suggest ONE clearly visible distinct hazard containing the tapped point, or hazards=[] if there is none. Consider clear housekeeping issues and unnecessary materials; never assume a cone is unnecessary merely because it is present. '
-        'Use a tight bounding rectangle; do not return an already-mapped hazard. '
+        'Use a bounding rectangle around the full visible extent of this hazard (e.g. the entire visible wire), not just the tapped section; do not return an already-mapped hazard. '
         'Each hazard object includes integer xmin,ymin,xmax,ymax between 0 and 1000, description, category, action. '
         'Allowed categories: '+', '.join(HSE_CATEGORIES)+'. '
         'Generate the safe corrective action automatically; escalate dangerous work to authorized competent personnel. '
@@ -766,9 +768,9 @@ def hse_accept_click(state,value,display_size):
     state['version']+=1
     return True
 
-HSE_ZOOM_HTML = '<!DOCTYPE html>\n<html><head><meta name="viewport" content="width=device-width, initial-scale=1">\n<style>\n*{box-sizing:border-box}body{margin:0;font:14px system-ui,sans-serif;color:var(--fg,#152638)}\n.toolbar{display:flex;align-items:center;gap:7px;padding:2px 0 7px;flex-wrap:wrap}\nbutton{font:inherit;min-width:42px;min-height:42px;padding:7px 12px;border:1px solid #9eabb7;border-radius:8px;background:var(--bg,#fff);color:var(--fg,#152638);cursor:pointer}\nbutton:disabled{opacity:.45;cursor:default}button:focus-visible{outline:3px solid #00815d}\n#percent{min-width:45px;text-align:center;font-weight:600;font-variant-numeric:tabular-nums}\n#viewport{width:100%;display:block;border-radius:8px;background:#13212d;touch-action:none;user-select:none;-webkit-user-select:none;cursor:crosshair}\n#hint{margin:5px 0 0;font-size:12px;line-height:1.3;color:var(--fg,#152638)}\n</style></head><body>\n<div class="toolbar"><button id="minus" type="button" aria-label="Zoom out">−</button><span id="percent">100%</span><button id="plus" type="button" aria-label="Zoom in">+</button><button id="reset" type="button">Reset zoom</button></div>\n<canvas id="viewport" aria-label="Pinch or zoom and tap the hazard photograph"></canvas>\n<p id="hint">Pinch to zoom • drag when zoomed • tap to select</p>\n<script>\n\'use strict\';\nconst canvas=document.getElementById(\'viewport\'), ctx=canvas.getContext(\'2d\');\nconst plus=document.getElementById(\'plus\'),minus=document.getElementById(\'minus\'),reset=document.getElementById(\'reset\'),percent=document.getElementById(\'percent\');\nlet W=1,H=1,iw=1,ih=1,scale=1,fit=1,ox=0,oy=0,z=1,ready=false,disabled=false;\nlet image=new Image(),source=\'\',boxes=[],selected=null,fraction=1,sequence=0,loadSerial=0;\nlet fingers=new Map(),gesture=null,ignoreTap=false,tapStart=null;\nconst clamp=(x,min,max)=>Math.min(max,Math.max(min,x));\nfunction message(type,payload={}){window.parent.postMessage({isStreamlitMessage:true,type,...payload},\'*\');}\nfunction frame(){message(\'streamlit:setFrameHeight\',{height:Math.ceil(document.body.getBoundingClientRect().height)+2});}\nfunction constrain(){const dw=iw*scale,dh=ih*scale;ox=dw<=W?(W-dw)/2:clamp(ox,W-dw,0);oy=dh<=H?(H-dh)/2:clamp(oy,H-dh,0);}\nfunction currentView(){return {zoom:z,cx:clamp((W/2-ox)/(iw*scale),0,1),cy:clamp((H/2-oy)/(ih*scale),0,1)};}\nfunction useView(v){z=clamp(Number(v?.zoom)||1,1,6);scale=fit*z;ox=W/2-clamp(Number(v?.cx??.5),0,1)*iw*scale;oy=H/2-clamp(Number(v?.cy??.5),0,1)*ih*scale;constrain();}\nfunction draw(){\n  ctx.clearRect(0,0,W,H);if(ready){\n    ctx.drawImage(image,ox,oy,iw*scale,ih*scale);\n    const dw=iw*scale,dh=ih*scale;\n    ctx.lineWidth=2;ctx.strokeStyle=\'#ff4036\';ctx.font=\'bold 13px system-ui\';ctx.textBaseline=\'top\';\n    boxes.forEach((b,i)=>{const x=ox+b[0]*dw,y=oy+b[1]*dh;ctx.strokeRect(x,y,(b[2]-b[0])*dw,(b[3]-b[1])*dh);\n      const label=String(i+1);ctx.fillStyle=\'#b51c19\';ctx.fillRect(x,y,ctx.measureText(label).width+8,19);ctx.fillStyle=\'white\';ctx.fillText(label,x+4,y+2);});\n    if(selected&&selected[0]>=0&&selected[1]>=0&&selected[1]<fraction){\n      const x=ox+selected[0]*dw,y=oy+selected[1]*dh;ctx.strokeStyle=\'#fff\';ctx.lineWidth=4;\n      ctx.beginPath();ctx.moveTo(x-10,y);ctx.lineTo(x+10,y);ctx.moveTo(x,y-10);ctx.lineTo(x,y+10);ctx.stroke();\n      ctx.strokeStyle=\'#0087d5\';ctx.lineWidth=2;ctx.stroke();\n    }\n  }\n  percent.textContent=Math.round(z*100)+\'%\';minus.disabled=!ready||disabled||z<=1.001;plus.disabled=!ready||disabled||z>=5.999;reset.disabled=!ready||disabled;\n}\nfunction resize(view){\n  W=Math.max(1,canvas.getBoundingClientRect().width);H=ready?Math.min(550,Math.max(210,W*ih/iw)):240;\n  canvas.style.height=H+\'px\';\n  const dpr=Math.min(3,window.devicePixelRatio||1);canvas.width=Math.round(W*dpr);canvas.height=Math.round(H*dpr);ctx.setTransform(canvas.width/W,0,0,canvas.height/H,0,0);\n  fit=Math.min(W/iw,H/ih);useView(view||{zoom:1,cx:.5,cy:.5});draw();frame();\n}\nfunction zoomAt(next,x,y){\n  if(!ready||disabled)return;\n  const ix=(x-ox)/scale,iy=(y-oy)/scale;\n  z=clamp(next,1,6);scale=fit*z;ox=x-ix*scale;oy=y-iy*scale;constrain();draw();\n}\nplus.onclick=()=>zoomAt(z*1.45,W/2,H/2);\nminus.onclick=()=>zoomAt(z/1.45,W/2,H/2);\nreset.onclick=()=>{useView({zoom:1,cx:.5,cy:.5});draw();};\nfunction local(e){const r=canvas.getBoundingClientRect();return {x:e.clientX-r.left,y:e.clientY-r.top};}\nfunction pair(){const p=[...fingers.values()];if(p.length<2)return null;return {x:(p[0].x+p[1].x)/2,y:(p[0].y+p[1].y)/2,d:Math.max(1,Math.hypot(p[0].x-p[1].x,p[0].y-p[1].y))};}\nfunction startPinch(){const p=pair();if(!p)return;ignoreTap=true;gesture={kind:\'pinch\',distance:p.d,z,ix:(p.x-ox)/scale,iy:(p.y-oy)/scale};}\ncanvas.addEventListener(\'pointerdown\',e=>{\n  if(!ready||disabled||(e.pointerType===\'mouse\'&&e.button!==0))return;\n  e.preventDefault();canvas.setPointerCapture(e.pointerId);\n  const p=local(e);fingers.set(e.pointerId,p);\n  if(fingers.size===1){ignoreTap=false;tapStart=p;gesture={kind:\'pan\',start:p,ox,oy};}\n  else startPinch();\n});\ncanvas.addEventListener(\'pointermove\',e=>{\n  if(!fingers.has(e.pointerId))return;\n  const p=local(e);fingers.set(e.pointerId,p);e.preventDefault();\n  if(fingers.size>=2){if(gesture?.kind!==\'pinch\')startPinch();const q=pair();\n    z=clamp(gesture.z*q.d/gesture.distance,1,6);scale=fit*z;ox=q.x-gesture.ix*scale;oy=q.y-gesture.iy*scale;constrain();draw();\n  }else if(gesture?.kind===\'pan\'){\n    if(Math.hypot(p.x-gesture.start.x,p.y-gesture.start.y)>7)ignoreTap=true;\n    if(ignoreTap&&z>1.001){ox=gesture.ox+p.x-gesture.start.x;oy=gesture.oy+p.y-gesture.start.y;constrain();draw();}\n  }\n});\nfunction endPointer(e,cancelled){\n  if(!fingers.has(e.pointerId))return;\n  const p=local(e),wasSingle=fingers.size===1;\n  fingers.delete(e.pointerId);\n  if(cancelled)ignoreTap=true;\n  if(fingers.size>=2){startPinch();return;}\n  if(fingers.size===1){const q=[...fingers.values()][0];ignoreTap=true;gesture={kind:\'pan\',start:q,ox,oy};return;}\n  if(wasSingle&&!ignoreTap&&!cancelled&&tapStart&&Math.hypot(p.x-tapStart.x,p.y-tapStart.y)<=9){\n    const x=(p.x-ox)/(iw*scale),y=(p.y-oy)/(ih*scale);\n    if(x>=0&&x<=1&&y>=0&&y<fraction&&!disabled){\n      selected=[x,y];draw();message(\'streamlit:setComponentValue\',{value:{x:x*1000,y:y*1000,width:1000,height:1000,unix_time:Date.now(),event_id:Date.now()+\'-\'+(++sequence),view:currentView()},dataType:\'json\'});\n    }\n  }\n  gesture=null;tapStart=null;ignoreTap=false;\n}\ncanvas.addEventListener(\'pointerup\',e=>endPointer(e,false));\ncanvas.addEventListener(\'pointercancel\',e=>endPointer(e,true));\ncanvas.addEventListener(\'lostpointercapture\',e=>{if(fingers.has(e.pointerId))endPointer(e,true);});\ncanvas.addEventListener(\'wheel\',e=>{if(e.ctrlKey||e.metaKey){e.preventDefault();const p=local(e);zoomAt(z*Math.exp(-e.deltaY*.009),p.x,p.y);}}, {passive:false});\nwindow.addEventListener(\'message\',e=>{\n  const d=e.data;if(e.source!==parent||!d||d.type!==\'streamlit:render\')return;\n  const args=d.args||{};disabled=!!d.disabled;\n  if(d.theme){document.body.style.setProperty(\'--fg\',d.theme.textColor||\'#152638\');document.body.style.setProperty(\'--bg\',d.theme.backgroundColor||\'#fff\');}\n  boxes=Array.isArray(args.boxes)?args.boxes:[];selected=Array.isArray(args.selected)?args.selected:null;fraction=Number(args.fraction)||1;\n  if(args.image!==source){source=args.image;ready=false;const serial=++loadSerial;let next=new Image();\n    next.onload=()=>{if(serial!==loadSerial)return;image=next;iw=image.naturalWidth;ih=image.naturalHeight;ready=true;resize(args.view);};\n    next.onerror=()=>{if(serial!==loadSerial)return;document.getElementById(\'hint\').textContent=\'Photo could not load. Use the location controls below.\';frame();};\n    next.src=source;\n  }else draw();\n  frame();\n});\nnew ResizeObserver(()=>{const w=canvas.getBoundingClientRect().width;if(Math.abs(w-W)>1)resize(ready?currentView():null);}).observe(canvas);\nmessage(\'streamlit:componentReady\',{apiVersion:1});resize();\n</script></body></html>\n'
+HSE_ZOOM_HTML = '<!DOCTYPE html>\n<html><head><meta name="viewport" content="width=device-width, initial-scale=1">\n<style>\n*{box-sizing:border-box}body{margin:0;font:14px system-ui,sans-serif;color:var(--fg,#152638)}\n.toolbar{display:flex;align-items:center;gap:7px;padding:2px 0 7px;flex-wrap:wrap}\nbutton{font:inherit;min-width:42px;min-height:42px;padding:7px 12px;border:1px solid #9eabb7;border-radius:8px;background:var(--bg,#fff);color:var(--fg,#152638);cursor:pointer}\nbutton:disabled{opacity:.45;cursor:default}button:focus-visible{outline:3px solid #00815d}\n#percent{min-width:45px;text-align:center;font-weight:600;font-variant-numeric:tabular-nums}\n#viewport{width:100%;display:block;border-radius:8px;background:#13212d;touch-action:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;cursor:crosshair}\n#hint{margin:5px 0 0;font-size:12px;line-height:1.3;color:var(--fg,#152638)}\n</style></head><body>\n<div class="toolbar"><button id="minus" type="button" aria-label="Zoom out">−</button><span id="percent">100%</span><button id="plus" type="button" aria-label="Zoom in">+</button><button id="reset" type="button">Reset zoom</button><button id="pan" type="button" hidden>Pan photo</button></div>\n<canvas id="viewport" aria-label="Pinch or zoom and tap the hazard photograph"></canvas>\n<p id="hint">Pinch to zoom • drag when zoomed • tap to select</p>\n<script>\n\'use strict\';\nconst canvas=document.getElementById(\'viewport\'), ctx=canvas.getContext(\'2d\');\nconst plus=document.getElementById(\'plus\'),minus=document.getElementById(\'minus\'),reset=document.getElementById(\'reset\'),percent=document.getElementById(\'percent\'),pan=document.getElementById(\'pan\'),hint=document.getElementById(\'hint\');\nlet W=1,H=1,iw=1,ih=1,scale=1,fit=1,ox=0,oy=0,z=1,ready=false,disabled=false;\nlet image=new Image(),source=\'\',boxes=[],selected=null,fraction=1,sequence=0,loadSerial=0;\nlet fingers=new Map(),gesture=null,ignoreTap=false,tapStart=null;\nlet tool=\'tap\',target=null,preview=null,drawing=null,panMode=false,revision=0;\nlet activeEdit=null,holdTimer=null,resizeDraft=null,pendingResize=null;\nconst HOLD_MS=3000, MOVE_SLOP=8, HANDLE_HIT=19, MIN_BOX=.0021;\nfunction clearHold(){if(holdTimer!==null){clearTimeout(holdTimer);holdTimer=null;}}\nfunction editBox(id){return id===\'manual\'?preview:(Number.isInteger(id)?boxes[id]:null);}\nfunction screenBox(b){return [ox+b[0]*iw*scale,oy+b[1]*ih*scale,ox+b[2]*iw*scale,oy+b[3]*ih*scale];}\nfunction handles(b){\n  const [l,t,r,d]=screenBox(b),mx=(l+r)/2,my=(t+d)/2;\n  return [{x:l,y:t,edges:[\'l\',\'t\']},{x:mx,y:t,edges:[\'t\']},{x:r,y:t,edges:[\'r\',\'t\']},\n    {x:l,y:my,edges:[\'l\']},{x:r,y:my,edges:[\'r\']},\n    {x:l,y:d,edges:[\'l\',\'b\']},{x:mx,y:d,edges:[\'b\']},{x:r,y:d,edges:[\'r\',\'b\']}];\n}\nfunction handleHit(p,b){let best=null,dist=HANDLE_HIT;for(const h of handles(b)){const d=Math.hypot(p.x-h.x,p.y-h.y);if(d<dist){dist=d;best=h;}}return best;}\nfunction hitMarker(p){\n  // Prefer the smallest box in overlaps; a numbered label selects its own marker.\n  const candidates=[];\n  boxes.forEach((b,i)=>{const [l,t,r,d]=screenBox(b);\n    const labelW=String(i+1).length*8+8;\n    if(p.x>=l&&p.x<=l+labelW&&p.y>=t&&p.y<=t+19)candidates.push({id:i,rank:-1,area:(r-l)*(d-t)});\n    else if(p.x>=l-7&&p.x<=r+7&&p.y>=t-7&&p.y<=d+7)candidates.push({id:i,rank:1,area:(r-l)*(d-t)});\n  });\n  if(preview){const [l,t,r,d]=screenBox(preview);if(p.x>=l-7&&p.x<=r+7&&p.y>=t-7&&p.y<=d+7)candidates.push({id:\'manual\',rank:0,area:(r-l)*(d-t)});}\n  candidates.sort((a,b)=>a.rank-b.rank||a.area-b.area);\n  return candidates.length?candidates[0].id:null;\n}\nfunction nearestEdges(p,b){const [l,t,r,d]=screenBox(b),edges=[[\'l\',Math.abs(p.x-l)],[\'r\',Math.abs(p.x-r)],[\'t\',Math.abs(p.y-t)],[\'b\',Math.abs(p.y-d)]];\n  edges.sort((a,b)=>a[1]-b[1]);return [edges[0][0]];\n}\nfunction beginResize(id,p,edges){const box=editBox(id);if(!box)return;\n  activeEdit=id;resizeDraft=[...box];gesture={kind:\'handle\',id,start:p,original:[...box],edges:edges||null};\n  ignoreTap=true;drawing=null;draw();\n}\nfunction resizeWith(p){\n  const g=gesture,b=[...g.original],dx=(p.x-g.start.x)/(iw*scale),dy=(p.y-g.start.y)/(ih*scale);\n  if(!g.edges){if(Math.hypot(p.x-g.start.x,p.y-g.start.y)<4)return b;\n    // A long press in the middle expands the side in the direction of movement.\n    g.edges=Math.abs(dx*iw*scale)>=Math.abs(dy*ih*scale)?[dx<0?\'l\':\'r\']:[dy<0?\'t\':\'b\'];\n  }\n  const sx=Math.min(MIN_BOX,b[2]-b[0]),sy=Math.min(MIN_BOX,b[3]-b[1]);\n  if(g.edges.includes(\'l\'))b[0]=clamp(b[0]+dx,0,b[2]-sx);\n  if(g.edges.includes(\'r\'))b[2]=clamp(b[2]+dx,b[0]+sx,1);\n  if(g.edges.includes(\'t\'))b[1]=clamp(b[1]+dy,0,b[3]-sy);\n  if(g.edges.includes(\'b\'))b[3]=clamp(b[3]+dy,b[1]+sy,fraction);\n  return b;\n}\nfunction showHandles(b){\n  const [l,t,r,d]=screenBox(b);ctx.lineWidth=3;ctx.strokeStyle=\'#00d9ff\';ctx.strokeRect(l,t,r-l,d-t);\n  for(const h of handles(b)){ctx.beginPath();ctx.arc(h.x,h.y,6,0,Math.PI*2);ctx.fillStyle=\'#fff\';ctx.fill();ctx.lineWidth=2;ctx.strokeStyle=\'#0086b5\';ctx.stroke();}\n}\nfunction resetEdit(){clearHold();activeEdit=null;resizeDraft=null;pendingResize=null;}\nconst areaMode=()=>tool===\'draw\'||tool===\'resize\';\nconst clamp=(x,min,max)=>Math.min(max,Math.max(min,x));\nfunction message(type,payload={}){window.parent.postMessage({isStreamlitMessage:true,type,...payload},\'*\');}\nfunction frame(){message(\'streamlit:setFrameHeight\',{height:Math.ceil(document.body.getBoundingClientRect().height)+2});}\nfunction constrain(){const dw=iw*scale,dh=ih*scale;ox=dw<=W?(W-dw)/2:clamp(ox,W-dw,0);oy=dh<=H?(H-dh)/2:clamp(oy,H-dh,0);}\nfunction currentView(){return {zoom:z,cx:clamp((W/2-ox)/(iw*scale),0,1),cy:clamp((H/2-oy)/(ih*scale),0,1)};}\nfunction useView(v){z=clamp(Number(v?.zoom)||1,1,6);scale=fit*z;ox=W/2-clamp(Number(v?.cx??.5),0,1)*iw*scale;oy=H/2-clamp(Number(v?.cy??.5),0,1)*ih*scale;constrain();}\nfunction draw(){\n  ctx.clearRect(0,0,W,H);if(ready){\n    ctx.drawImage(image,ox,oy,iw*scale,ih*scale);\n    const dw=iw*scale,dh=ih*scale;\n    ctx.lineWidth=2;ctx.strokeStyle=\'#ff4036\';ctx.font=\'bold 13px system-ui\';ctx.textBaseline=\'top\';\n    boxes.forEach((b,i)=>{if(i===activeEdit&&resizeDraft)b=resizeDraft;ctx.strokeStyle=(tool===\'resize\'&&i===target)?\'#00d9ff\':\'#ff4036\';ctx.lineWidth=(tool===\'resize\'&&i===target)?3:2;const x=ox+b[0]*dw,y=oy+b[1]*dh;ctx.strokeRect(x,y,(b[2]-b[0])*dw,(b[3]-b[1])*dh);\n      const label=String(i+1);ctx.fillStyle=\'#b51c19\';ctx.fillRect(x,y,ctx.measureText(label).width+8,19);ctx.fillStyle=\'white\';ctx.fillText(label,x+4,y+2);});\n    const mark=drawing||(activeEdit===\'manual\'&&resizeDraft?resizeDraft:preview);\n    if(mark){const x=ox+mark[0]*dw,y=oy+mark[1]*dh,w=(mark[2]-mark[0])*dw,h=(mark[3]-mark[1])*dh;\n      ctx.fillStyle=\'rgba(0,135,213,0.13)\';ctx.fillRect(x,y,w,h);ctx.strokeStyle=\'#00d9ff\';ctx.lineWidth=3;\n      ctx.setLineDash([6,3]);ctx.strokeRect(x,y,w,h);ctx.setLineDash([]);\n    }\n    if(activeEdit!==null){const b=resizeDraft||editBox(activeEdit);if(b)showHandles(b);}\n    if(activeEdit===null&&!areaMode()&&selected&&selected[0]>=0&&selected[1]>=0&&selected[1]<fraction){\n      const x=ox+selected[0]*dw,y=oy+selected[1]*dh;ctx.strokeStyle=\'#fff\';ctx.lineWidth=4;\n      ctx.beginPath();ctx.moveTo(x-10,y);ctx.lineTo(x+10,y);ctx.moveTo(x,y-10);ctx.lineTo(x,y+10);ctx.stroke();\n      ctx.strokeStyle=\'#0087d5\';ctx.lineWidth=2;ctx.stroke();\n    }\n  }\n  percent.textContent=Math.round(z*100)+\'%\';minus.disabled=!ready||disabled||z<=1.001;plus.disabled=!ready||disabled||z>=5.999;reset.disabled=!ready||disabled;pan.hidden=!areaMode();pan.disabled=!ready||disabled;pan.textContent=panMode?\'Draw area\':\'Pan photo\';\n  hint.textContent=pendingResize?\'Applying rectangle…\':activeEdit!==null?\'Resize active • drag any white handle • tap outside to finish\':areaMode()?(panMode?\'Drag to pan • pinch to zoom • choose Draw area to mark\':\'Drag one finger between opposite corners • pinch to zoom • Pan photo to reposition\'):\'Tap to identify • hold a rectangle for 3 seconds to resize • pinch to zoom\';\n}\nfunction resize(view){\n  W=Math.max(1,canvas.getBoundingClientRect().width);H=ready?Math.min(550,Math.max(210,W*ih/iw)):240;\n  canvas.style.height=H+\'px\';\n  const dpr=Math.min(3,window.devicePixelRatio||1);canvas.width=Math.round(W*dpr);canvas.height=Math.round(H*dpr);ctx.setTransform(canvas.width/W,0,0,canvas.height/H,0,0);\n  fit=Math.min(W/iw,H/ih);useView(view||{zoom:1,cx:.5,cy:.5});draw();frame();\n}\nfunction zoomAt(next,x,y){\n  if(!ready||disabled)return;\n  const ix=(x-ox)/scale,iy=(y-oy)/scale;\n  z=clamp(next,1,6);scale=fit*z;ox=x-ix*scale;oy=y-iy*scale;constrain();draw();\n}\nplus.onclick=()=>zoomAt(z*1.45,W/2,H/2);\nminus.onclick=()=>zoomAt(z/1.45,W/2,H/2);\nreset.onclick=()=>{useView({zoom:1,cx:.5,cy:.5});draw();};\nfunction local(e){const r=canvas.getBoundingClientRect();return {x:e.clientX-r.left,y:e.clientY-r.top};}\npan.onclick=()=>{if(areaMode()){panMode=!panMode;drawing=null;draw();frame();}};\nfunction photoPoint(p,clip=false){\n  const x=(p.x-ox)/(iw*scale),y=(p.y-oy)/(ih*scale);\n  if(!clip&&(x<0||x>1||y<0||y>=fraction))return null;\n  return [clamp(x,0,1),clamp(y,0,fraction)];\n}\nfunction rectangle(a,b){return [Math.min(a[0],b[0]),Math.min(a[1],b[1]),Math.max(a[0],b[0]),Math.max(a[1],b[1])];}\nfunction emit(value){message(\'streamlit:setComponentValue\',{value:{...value,tool,target,revision,unix_time:Date.now(),event_id:Date.now()+\'-\'+(++sequence),view:currentView()},dataType:\'json\'});}\nfunction pair(){const p=[...fingers.values()];if(p.length<2)return null;return {x:(p[0].x+p[1].x)/2,y:(p[0].y+p[1].y)/2,d:Math.max(1,Math.hypot(p[0].x-p[1].x,p[0].y-p[1].y))};}\nfunction startPinch(){const p=pair();if(!p)return;clearHold();ignoreTap=true;drawing=null;resizeDraft=null;gesture={kind:\'pinch\',distance:p.d,z,ix:(p.x-ox)/scale,iy:(p.y-oy)/scale};}\ncanvas.addEventListener(\'contextmenu\',e=>e.preventDefault());\ncanvas.addEventListener(\'pointerdown\',e=>{\n  if(!ready||disabled||pendingResize||(e.pointerType===\'mouse\'&&e.button!==0))return;\n  e.preventDefault();canvas.setPointerCapture(e.pointerId);\n  const p=local(e);fingers.set(e.pointerId,p);\n  if(fingers.size===1){\n    clearHold();ignoreTap=false;tapStart=p;\n    let box=activeEdit!==null?editBox(activeEdit):null,handle=box?handleHit(p,box):null;\n    if(handle){beginResize(activeEdit,p,handle.edges);return;}\n    const exitedEdit=activeEdit!==null;\n    if(exitedEdit){activeEdit=null;resizeDraft=null;draw();}\n    const start=photoPoint(p);\n    if(areaMode()&&!panMode&&start&&!exitedEdit){gesture={kind:\'draw\',start:p,photoStart:start};drawing=rectangle(start,start);}\n    else {gesture={kind:\'pan\',start:p,ox,oy};if(areaMode()||exitedEdit)ignoreTap=true;}\n    const hit=hitMarker(p);\n    if(hit!==null&&!panMode){\n      holdTimer=setTimeout(()=>{\n        holdTimer=null;\n        if(fingers.size!==1||pendingResize||!gesture||![\'pan\',\'draw\'].includes(gesture.kind))return;\n        const q=[...fingers.values()][0],b=editBox(hit);\n        if(!b||Math.hypot(q.x-p.x,q.y-p.y)>MOVE_SLOP)return;\n        let h=handleHit(p,b);\n        // A touch against a side can resize that side immediately; in the interior,\n        // choose the side from the drag direction.\n        let edges=h?h.edges:null;\n        if(!edges){const [l,t,r,d]=screenBox(b);if(Math.min(Math.abs(p.x-l),Math.abs(p.x-r),Math.abs(p.y-t),Math.abs(p.y-d))<=HANDLE_HIT)edges=nearestEdges(p,b);}\n        beginResize(hit,p,edges);frame();\n      },HOLD_MS);\n    }\n  }else{startPinch();draw();}\n});\ncanvas.addEventListener(\'pointermove\',e=>{\n  if(!fingers.has(e.pointerId))return;\n  const p=local(e);fingers.set(e.pointerId,p);e.preventDefault();\n  if(tapStart&&Math.hypot(p.x-tapStart.x,p.y-tapStart.y)>MOVE_SLOP)clearHold();\n  if(fingers.size>=2){if(gesture?.kind!==\'pinch\')startPinch();const q=pair();\n    z=clamp(gesture.z*q.d/gesture.distance,1,6);scale=fit*z;ox=q.x-gesture.ix*scale;oy=q.y-gesture.iy*scale;constrain();draw();\n  }else if(gesture?.kind===\'handle\'){\n    resizeDraft=resizeWith(p);draw();\n  }else if(gesture?.kind===\'draw\'){\n    drawing=rectangle(gesture.photoStart,photoPoint(p,true));draw();\n  }else if(gesture?.kind===\'pan\'){\n    if(Math.hypot(p.x-gesture.start.x,p.y-gesture.start.y)>7)ignoreTap=true;\n    if(ignoreTap&&z>1.001){ox=gesture.ox+p.x-gesture.start.x;oy=gesture.oy+p.y-gesture.start.y;constrain();draw();}\n  }\n});\nfunction endPointer(e,cancelled){\n  if(!fingers.has(e.pointerId))return;\n  clearHold();const p=local(e),wasSingle=fingers.size===1;\n  fingers.delete(e.pointerId);\n  if(cancelled){ignoreTap=true;drawing=null;resizeDraft=null;}\n  if(fingers.size>=2){startPinch();return;}\n  if(fingers.size===1){const q=[...fingers.values()][0];ignoreTap=true;gesture={kind:\'pan\',start:q,ox,oy};return;}\n  if(wasSingle&&gesture?.kind===\'handle\'&&!cancelled&&!disabled){\n    const g=gesture,b=resizeWith(p);\n    if(b.some((v,i)=>Math.abs(v-g.original[i])>1e-7)){\n      if(g.id===\'manual\')preview=b;else boxes[g.id]=b;\n      pendingResize={id:g.id,box:b,revision};emit({kind:\'direct_resize\',marker:g.id,box:b});\n    }\n    resizeDraft=null;\n  }else if(wasSingle&&gesture?.kind===\'draw\'&&!ignoreTap&&!cancelled&&!disabled){\n    const b=rectangle(gesture.photoStart,photoPoint(p,true));\n    if(Math.hypot(p.x-gesture.start.x,p.y-gesture.start.y)>5&&b[2]-b[0]>=.002&&b[3]-b[1]>=.002){\n      preview=b;emit({kind:\'area\',box:b});\n    }\n  }else if(!areaMode()&&wasSingle&&!ignoreTap&&!cancelled&&tapStart&&Math.hypot(p.x-tapStart.x,p.y-tapStart.y)<=9){\n    const x=(p.x-ox)/(iw*scale),y=(p.y-oy)/(ih*scale);\n    if(x>=0&&x<=1&&y>=0&&y<fraction&&!disabled){\n      selected=[x,y];draw();emit({kind:\'tap\',x:x*1000,y:y*1000,width:1000,height:1000});\n    }\n  }\n  gesture=null;tapStart=null;ignoreTap=false;drawing=null;resizeDraft=null;draw();frame();\n}\ncanvas.addEventListener(\'pointerup\',e=>endPointer(e,false));\ncanvas.addEventListener(\'pointercancel\',e=>endPointer(e,true));\ncanvas.addEventListener(\'lostpointercapture\',e=>{if(fingers.has(e.pointerId))endPointer(e,true);});\ncanvas.addEventListener(\'wheel\',e=>{if(e.ctrlKey||e.metaKey){e.preventDefault();const p=local(e);zoomAt(z*Math.exp(-e.deltaY*.009),p.x,p.y);}}, {passive:false});\nwindow.addEventListener(\'message\',e=>{\n  const d=e.data;if(e.source!==parent||!d||d.type!==\'streamlit:render\')return;\n  const args=d.args||{};disabled=!!d.disabled;\n  if(d.theme){document.body.style.setProperty(\'--fg\',d.theme.textColor||\'#152638\');document.body.style.setProperty(\'--bg\',d.theme.backgroundColor||\'#fff\');}\n  const nextTool=args.tool||\'tap\',nextTarget=Number.isInteger(args.target)?args.target:null,nextRevision=Number(args.revision)||0;\n  const nextBoxes=Array.isArray(args.boxes)?args.boxes:[],nextPreview=Array.isArray(args.preview)?args.preview:null;\n  const changed=nextTool!==tool||nextTarget!==target||args.image!==source||nextRevision!==revision||disabled;\n  if(changed){\n    const ack=pendingResize&&(nextRevision===pendingResize.revision+1)&&nextTool===tool&&args.image===source&&\n      (pendingResize.id===\'manual\'?nextPreview:nextBoxes[pendingResize.id])?.every((v,i)=>Math.abs(v-pendingResize.box[i])<1e-7);\n    const keep=ack?pendingResize.id:null;\n    resetEdit();activeEdit=keep;panMode=false;drawing=null;gesture=null;fingers.clear();ignoreTap=true;\n  }else if(pendingResize){\n    // Ignore intermediate renders while awaiting the revision acknowledgement.\n    frame();return;\n  }\n  tool=nextTool;target=nextTarget;revision=nextRevision;preview=nextPreview;\n  boxes=nextBoxes;selected=Array.isArray(args.selected)?args.selected:null;fraction=Number(args.fraction)||1;\n  if(args.image!==source){source=args.image;ready=false;const serial=++loadSerial;let next=new Image();\n    next.onload=()=>{if(serial!==loadSerial)return;image=next;iw=image.naturalWidth;ih=image.naturalHeight;ready=true;resize(args.view);};\n    next.onerror=()=>{if(serial!==loadSerial)return;document.getElementById(\'hint\').textContent=\'Photo could not load. Use the location controls below.\';frame();};\n    next.src=source;\n  }else draw();\n  frame();\n});\nnew ResizeObserver(()=>{const w=canvas.getBoundingClientRect().width;if(Math.abs(w-W)>1)resize(ready?currentView():null);}).observe(canvas);\nmessage(\'streamlit:componentReady\',{apiVersion:1});resize();\n</script></body></html>\n'
 
-def hse_zoom_component(raw,hazards,point,fraction,view,rid):
+def hse_zoom_component(raw,hazards,point,fraction,view,rid,tool,target,preview,revision):
     # Embedded static component: only app.py changes, no npm/CDN or extra repo files.
     import hashlib,tempfile,os
     from pathlib import Path
@@ -783,7 +785,7 @@ def hse_zoom_component(raw,hazards,point,fraction,view,rid):
         os.replace(name,index)
     viewer=declare_component('ccd_hse_zoom',path=str(folder))
     return viewer(image=raw,boxes=[h[:4] for h in hazards],selected=point,fraction=fraction,
-                  view=view,default=None,key='hse_zoom_v444_'+rid)
+                  view=view,tool=tool,target=target,preview=preview,revision=revision,default=None,key='hse_zoom_v446_'+rid)
 
 def hse_manual_description(kind,description):
     description=str(description).strip()
@@ -830,10 +832,21 @@ def hse_manual_box(point,fraction,width=.08,height=.08):
     if not(0<=x<=1 and 0<=y<fraction): raise ValueError('Choose a location inside the photograph.')
     return [max(0,x-width/2),max(0,y-height/2),min(1,x+width/2),min(fraction,y+height/2)]
 
-def hse_manual_proposal(kind,description,point,fraction,hazards):
-    if len(hazards)>=10: raise ValueError('Maximum 10 mapped hazards per photograph.')
+def hse_valid_box(box,fraction):
+    if not isinstance(box,(list,tuple)) or len(box)!=4 or not all(type(v) in (int,float) for v in box):
+        raise ValueError('Invalid rectangle.')
+    x1,y1,x2,y2=box
+    if not (0<=x1<x2<=1 and 0<=y1<y2<=fraction and x2-x1>=.002 and y2-y1>=.002):
+        raise ValueError('Draw a rectangle inside the photo with at least 0.2% width and height.')
+    return list(box)
+
+def hse_box_center(box):
+    return [(box[0]+box[2])/2,(box[1]+box[3])/2]
+
+def hse_manual_proposal(kind,description,point,fraction,hazards,box=None):
+    if len(hazards)>=MAX_HSE_HAZARDS: raise ValueError('Maximum 30 mapped hazards per photograph.')
     category,desc=hse_manual_description(kind,description)
-    box=hse_manual_box(point,fraction)
+    box=hse_valid_box(box,fraction) if box is not None else hse_manual_box(point,fraction)
     if any(old[4].strip().casefold()==desc.casefold() and hse_overlap(box,old)>.2 for old in hazards):
         raise ValueError('This observation is already mapped.')
     fallback=False
@@ -852,85 +865,162 @@ def hse_safe_view(value):
     except (KeyError,ValueError,TypeError):pass
     return None
 
+def hse_direct_resize(state,value,fraction):
+    box=hse_valid_box(value.get('box'),fraction)
+    marker=value.get('marker')
+    if marker=='manual':
+        if state.get('manual_box') is None or not state.get('manual_point'):
+            raise ValueError('No manual rectangle is selected.')
+        state['manual_box']=box;state['point']=hse_box_center(box)
+        state['feedback']=['success','Manual rectangle resized. Add the hazard when ready.']
+    elif type(marker) is int and 0<=marker<len(state['hazards']):
+        hazards=state['hazards']
+        hazards[marker]=[*box,*hazards[marker][4:]]
+        state['feedback']=['success',f'Marker {marker+1} resized. Save the updated hazard map when finished.']
+    else: raise ValueError('Choose a valid hazard rectangle.')
+    state['version']+=1
+
 def hse_editor(rid,raw,original,fraction=1.0):
-    st.caption('Pinch to zoom in/out; drag to inspect the enlarged photograph. Tap a missed hazard for AI identification, or choose Manual to describe a hazard yourself. AI drafts the corrective action in either mode.')
+    st.caption('Tap to identify a hazard. Hold any rectangle for 3 seconds until white handles appear, then drag its sides or corners. Pinch to zoom. Tap outside the rectangle to finish resizing.')
     if type(fraction) not in (int,float) or not 0<fraction<=1: fraction=1.0
-    # Preserve V4.4.3 unsaved edits if the running session survives the update.
     statekey='hse_edit_v443_'+rid
     state=st.session_state.setdefault(statekey,{'hazards':json.loads(json.dumps(original)),'point':[.5,min(.5,fraction/2)],'version':0,'last_click':None})
     hazards=state['hazards']
     if state.pop('clear_manual',False): st.session_state.pop('hse_manual_desc_'+rid,None)
-    mode=st.radio('Tap mode',['AI identify','Manual select'],horizontal=True,key='hse_tap_mode_v444_'+rid)
+    modes=['AI identify','Manual select','Draw new area','Resize existing area']
+    mode=st.radio('Hazard mapping tool',modes,horizontal=True,key='hse_tool_v445_'+rid)
     key=rid+'_'+str(state['version'])
+    target=None
+    if mode=='Resize existing area':
+        if hazards:
+            target=st.selectbox('Choose hazard to resize',list(range(len(hazards))),index=min(state.get('resize_target',0),len(hazards)-1),format_func=lambda i:f'{i+1}. {hazards[i][5]} — {hazards[i][4]}',key='hse_resize_'+key)
+            state['resize_target']=target
+            st.caption(f'Draw a replacement rectangle for marker {target+1}. Its category, description and action will stay unchanged.')
+        else: st.info('Add a hazard first.')
+    elif mode=='Draw new area':
+        st.caption('Drag from one corner of the hazard to its opposite corner. For a long wire, draw a single wide, shallow rectangle. Then enter the hazard details below.')
+    else: st.caption('Tap a visible hazard. Hold the mapped box (or blue manual rectangle) for 3 seconds to resize it directly.')
+    tool={'AI identify':'ai','Manual select':'manual','Draw new area':'draw','Resize existing area':'resize'}[mode]
     def identify():
         try:
             with st.spinner('AI is identifying the tapped hazard and corrective action…'):
                 proposal=hse_identify_point(raw,fraction,state['point'],hazards)
             hazards.append(proposal)
-            state['version']+=1
+            state['version']+=1;state.pop('manual_box',None)
             state['feedback']=['success',f'Added {proposal[5]} — {proposal[4]}']
             st.rerun()
         except Exception as exc:
             state['feedback']=['warning',str(exc)+' You can add the observation manually below.']
+    preview=state.get('manual_box') if tool in ('manual','draw') else None
     try:
-        value=hse_zoom_component(raw,hazards,state['point'] if state.get('last_click') or state.get('manual_point') else None,
-                                 fraction,state.get('view'),rid)
-        if hse_accept_click(state,value,(1000,1000)):
+        value=hse_zoom_component(raw,hazards,state['point'] if state.get('manual_point') else None,
+                                 fraction,state.get('view'),rid,tool,target,preview,state['version'])
+    except Exception:
+        value=None
+        st.image(hse_overlay(raw,hazards),use_container_width=True)
+        st.caption('Interactive zoom unavailable. Use the rectangle boundary controls below.')
+    # Each gesture is processed once. Stale events from a different tool,
+    # marker or draft version cannot overwrite the current selection.
+    if isinstance(value,dict) and value!=state.get('last_click'):
+        state['last_click']=dict(value)
+        if value.get('tool')==tool and value.get('revision')==state['version']:
             view=hse_safe_view(value.get('view'))
             if view: state['view']=view
-            key=rid+'_'+str(state['version'])
-            if mode=='AI identify': identify()
-            else: state.pop('feedback',None)
-            st.rerun()
-    except Exception:
-        display=hse_overlay(raw,hazards)
-        st.image(display,use_container_width=True)
-        st.caption('Interactive zoom unavailable. Use the precise location controls below.')
+            try:
+                if value.get('kind')=='direct_resize':
+                    if value.get('marker')=='manual' and tool not in ('manual','draw'):
+                        raise ValueError('Choose Manual select or Draw new area first.')
+                    hse_direct_resize(state,value,fraction)
+                    st.rerun()
+                elif value.get('kind')=='area' and tool in ('draw','resize') and value.get('target')==target:
+                    box=hse_valid_box(value.get('box'),fraction)
+                    if tool=='resize' and target is not None:
+                        hazards[target]=[*box,*hazards[target][4:]]
+                        state['feedback']=['success',f'Marker {target+1} resized. Save the updated hazard map when finished.']
+                    elif tool=='draw':
+                        state['manual_box']=box;state['point']=hse_box_center(box)
+                        state['manual_point']=True;state.pop('feedback',None)
+                    state['version']+=1;st.rerun()
+                elif value.get('kind')=='tap' and tool in ('ai','manual'):
+                    point=normalized_click(value,(1000,1000))
+                    if point is not None and point[1]<fraction:
+                        state['point']=list(point);state['manual_point']=True
+                        state['manual_box']=hse_manual_box(point,fraction)
+                        state['version']+=1
+                        if tool=='ai':identify()
+                        else:state.pop('feedback',None)
+                        st.rerun()
+            except ValueError as exc:
+                if value.get('kind')=='direct_resize':state['version']+=1
+                state['feedback']=['warning',str(exc)];st.rerun()
     if state.get('feedback'):
-        kind,message=state['feedback']
-        (st.success if kind=='success' else st.warning)(message)
-    if len(hazards)>=10: st.info('Maximum 10 hazards. Remove a marker before adding another.')
-    st.write(f'**{len(hazards)} mapped hazards**')
+        status,message=state['feedback']
+        (st.success if status=='success' else st.warning)(message)
+    st.write(f'**{len(hazards)} / {MAX_HSE_HAZARDS} mapped hazards**')
+    if len(hazards)>=MAX_HSE_HAZARDS: st.info('Maximum 30 hazards. Resize or remove existing markers before adding another.')
     point=state['point']
-    has_point=bool(state.get('last_click') or state.get('manual_point'))
-    if has_point:
+    has_point=bool(state.get('manual_point'))
+    if has_point and tool in ('ai','manual'):
         st.caption(f"Selected location: {point[0]*100:.1f}% from left, {point[1]*100:.1f}% from top")
-        if st.button('Retry AI at selected location',disabled=len(hazards)>=10,key='hse_retry_'+key): identify()
-    # Always visible, no need to locate a hidden manual-marker placeholder.
+        if st.button('Retry AI at selected location',disabled=len(hazards)>=MAX_HSE_HAZARDS,key='hse_retry_'+key): identify()
+    if target is not None:
+        q=hazards[target]
+        with st.expander(f'Adjust marker {target+1} boundaries precisely (%)'):
+            c1,c2=st.columns(2)
+            with c1:
+                x1=st.number_input('Left %',0.,100.,float(q[0]*100),step=.1,key='hse_rx1_'+key+str(target))
+                y1=st.number_input('Top %',0.,100.,float(q[1]*100),step=.1,key='hse_ry1_'+key+str(target))
+            with c2:
+                x2=st.number_input('Right %',0.,100.,float(q[2]*100),step=.1,key='hse_rx2_'+key+str(target))
+                y2=st.number_input('Bottom %',0.,100.,float(q[3]*100),step=.1,key='hse_ry2_'+key+str(target))
+            if st.button('Apply resized area',key='hse_resize_apply_'+key):
+                try:
+                    box=hse_valid_box([x1/100,y1/100,x2/100,y2/100],fraction)
+                    hazards[target]=[*box,*q[4:]];state['version']+=1
+                    state['feedback']=['success',f'Marker {target+1} resized.'];st.rerun()
+                except ValueError as exc: st.warning(str(exc))
+        if st.button(f'Remove hazard {target+1}',key='hse_remove_top_'+key):
+            hazards.pop(target);state['version']+=1;state['feedback']=['success','Hazard removed from the unsaved map.'];st.rerun()
     with st.container(border=True):
         st.markdown('**Add hazard manually**')
-        st.caption('Tap the location, select the hazard type and describe what you observed. AI supplies the corrective action. Verify the actual hazard before adding it.')
-        if not has_point: st.info('Select a point in the photograph first, or set its location below.')
-        with st.expander('Set precise location manually',expanded=False):
-            x=st.number_input('Horizontal %',0.,100.,float(point[0]*100),step=.5,key='hse_point_x_'+key)
-            y=st.number_input('Vertical %',0.,100.,float(point[1]*100),step=.5,key='hse_point_y_'+key)
-            if st.button('Use this location',key='hse_set_manual_'+key):
-                if y/100>=fraction: st.warning('Choose a location inside the photograph.')
-                else:
-                    state['point']=[x/100,y/100];state['manual_point']=True
+        st.caption('Select or draw the hazard area, choose the type and describe the observation. AI supplies the corrective action.')
+        if not has_point: st.info('Select a point, draw a rectangle, or set the rectangle boundaries below.')
+        box=state.get('manual_box')
+        if box is None: box=hse_manual_box(point,fraction)
+        if has_point: st.caption(f'Selected area: {(box[2]-box[0])*100:.1f}% wide × {(box[3]-box[1])*100:.1f}% high')
+        with st.expander('Adjust manual rectangle — width, height and position (%)',expanded=False):
+            c1,c2=st.columns(2)
+            with c1:
+                x1=st.number_input('Left %',0.,100.,float(box[0]*100),step=.1,key='hse_mx1_'+key)
+                y1=st.number_input('Top %',0.,100.,float(box[1]*100),step=.1,key='hse_my1_'+key)
+            with c2:
+                x2=st.number_input('Right %',0.,100.,float(box[2]*100),step=.1,key='hse_mx2_'+key)
+                y2=st.number_input('Bottom %',0.,100.,float(box[3]*100),step=.1,key='hse_my2_'+key)
+            if st.button('Use this rectangle',key='hse_manual_area_'+key):
+                try:
+                    state['manual_box']=hse_valid_box([x1/100,y1/100,x2/100,y2/100],fraction)
+                    state['point']=hse_box_center(state['manual_box']);state['manual_point']=True
                     state['version']+=1;state.pop('feedback',None);st.rerun()
-        # Stable input keys preserve a typed observation even if the location is changed.
-        with st.form('hse_manual_form_v444_'+rid,clear_on_submit=False):
-            kind=st.selectbox('Hazard type',['Unwanted material', 'Housekeeping']+[c for c in HSE_CATEGORIES if c!='Housekeeping'],index=1,key='hse_manual_type_'+rid)
-            description=st.text_area('Describe the visible hazard',placeholder='e.g. Redundant traffic cone stored in the work area, or sandy and unclean floor',max_chars=500,key='hse_manual_desc_'+rid)
-            if st.form_submit_button('Add hazard & generate corrective action',type='primary',disabled=not has_point or len(hazards)>=10):
+                except ValueError as exc: st.warning(str(exc))
+        with st.form('hse_manual_form_v445_'+rid,clear_on_submit=False):
+            kind=st.selectbox('Hazard type',['Unwanted material','Housekeeping']+[c for c in HSE_CATEGORIES if c!='Housekeeping'],index=1,key='hse_manual_type_'+rid)
+            description=st.text_area('Describe the visible hazard',placeholder='e.g. Hanging unconcealed electrical wire across the wall',max_chars=500,key='hse_manual_desc_'+rid)
+            if st.form_submit_button('Add hazard & generate corrective action',type='primary',disabled=not has_point or len(hazards)>=MAX_HSE_HAZARDS):
                 try:
                     with st.spinner('Generating corrective action for your observation…'):
-                        proposal,fallback=hse_manual_proposal(kind,description,state['point'],fraction,hazards)
+                        proposal,fallback=hse_manual_proposal(kind,description,state['point'],fraction,hazards,box=state.get('manual_box'))
                     hazards.append(proposal);state['version']+=1
                     state['feedback']=['warning' if fallback else 'success',
                         ('AI temporarily unavailable. Added editable standard guidance; verify or regenerate it before approval. ' if fallback else 'Manual hazard added; AI corrective action generated. ')+proposal[4]]
-                    state['clear_manual']=True
+                    state['clear_manual']=True;state.pop('manual_box',None);state['manual_point']=False
                     st.rerun()
                 except Exception as exc: st.error(str(exc))
     if hazards:
-        for n,h in enumerate(hazards,1):
-            with st.container(border=True):
-                st.write(f'{n}. **{h[5]}** — {h[4]}')
-                st.write('Corrective action: '+h[6])
-        idx=st.selectbox('Choose marker to edit or remove',list(range(len(hazards))),
+        idx=st.selectbox('Choose hazard to edit or remove',list(range(len(hazards))),
                          format_func=lambda i:f'{i+1}. {hazards[i][5]} — {hazards[i][4]}',key='hse_pick_'+key)
         item=hazards[idx]
+        if st.button(f'Remove hazard {idx+1}',key='hse_delete_'+key):
+            hazards.pop(idx);state['version']+=1;state['feedback']=['success','Hazard removed from the unsaved map.'];st.rerun()
         if st.button('Regenerate corrective action with AI',key='hse_regen_'+key+'_'+str(idx)):
             try:
                 with st.spinner('Generating corrective action…'):
@@ -945,25 +1035,31 @@ def hse_editor(rid,raw,original,fraction=1.0):
             with st.expander('Adjust marker boundaries (%)'):
                 c1,c2=st.columns(2)
                 with c1:
-                    x1=st.number_input('Left %',0.,100.,float(item[0]*100),step=.5)
-                    y1=st.number_input('Top %',0.,100.,float(item[1]*100),step=.5)
+                    x1=st.number_input('Left %',0.,100.,float(item[0]*100),step=.1)
+                    y1=st.number_input('Top %',0.,100.,float(item[1]*100),step=.1)
                 with c2:
-                    x2=st.number_input('Right %',0.,100.,float(item[2]*100),step=.5)
-                    y2=st.number_input('Bottom %',0.,100.,float(item[3]*100),step=.5)
+                    x2=st.number_input('Right %',0.,100.,float(item[2]*100),step=.1)
+                    y2=st.number_input('Bottom %',0.,100.,float(item[3]*100),step=.1)
             if st.form_submit_button('Apply marker changes'):
-                proposal=[x1/100,y1/100,x2/100,y2/100,description.strip(),category,action.strip()]
                 try:
+                    box=hse_valid_box([x1/100,y1/100,x2/100,y2/100],fraction)
+                    proposal=[*box,description.strip(),category,action.strip()]
                     validate_ai_draft([proposal],True)
-                    if proposal[3]>fraction: raise ValueError('Keep the marker inside the photograph')
                 except ValueError as exc: st.error(str(exc))
                 else:
                     hazards[idx]=proposal;state['version']+=1;state.pop('feedback',None);st.rerun()
-        if st.button('Remove selected marker',key='hse_delete_'+key):
-            hazards.pop(idx);state['version']+=1;state.pop('feedback',None);st.rerun()
-    else: st.info('Tap a clearly visible hazard to begin mapping.')
+        with st.expander('All mapped hazards — review or remove',expanded=False):
+            for n,h in enumerate(hazards,1):
+                with st.container(border=True):
+                    st.write(f'{n}. **{h[5]}** — {h[4]}')
+                    st.write('Corrective action: '+h[6])
+                    if st.button(f'Remove hazard {n}',key='hse_remove_card_'+key+'_'+str(n)):
+                        hazards.pop(n-1);state['version']+=1
+                        state['feedback']=['success','Hazard removed from the unsaved map.'];st.rerun()
+    else: st.info('Tap or draw a clearly visible hazard to begin mapping.')
     if st.button('Discard unsaved edits',disabled=hazards==original,key='hse_reset_'+key):
         state['hazards']=json.loads(json.dumps(original));state['version']+=1
-        state.pop('feedback',None);st.rerun()
+        state.pop('feedback',None);state.pop('manual_box',None);state['manual_point']=False;st.rerun()
     return hazards,hazards!=original
 
 def revise_scene(row,raw):
@@ -979,7 +1075,7 @@ def revise_scene(row,raw):
             result=competition_rpc('ccd_admin_scene_revision',{'p_id':rid,'p_content':hazards})
             oldstate=st.session_state.get('hse_edit_v443_'+rid)
             if oldstate is not None:
-                oldstate['hazards']=json.loads(json.dumps(row['hazard_map']));oldstate['version']+=1;oldstate.pop('feedback',None)
+                oldstate['hazards']=json.loads(json.dumps(row['hazard_map']));oldstate['version']+=1;oldstate.pop('feedback',None);oldstate.pop('manual_box',None);oldstate['manual_point']=False
             st.session_state['hse_v443_pending_select']=str(result)
             st.session_state['hse_v440_editor_notice']='Updated hazard map saved as a TEST draft. Review and approve it when ready; prior results remain intact.'
             st.rerun()
