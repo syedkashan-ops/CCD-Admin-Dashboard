@@ -7,10 +7,10 @@ import requests
 import streamlit as st
 import pydeck as pdk
 
-st.set_page_config(page_title="CCD | Admin V4.4.6", page_icon="📍", layout="wide", initial_sidebar_state="collapsed")
+st.set_page_config(page_title="CCD | Admin V4.5.0", page_icon="📍", layout="wide", initial_sidebar_state="collapsed")
 st.markdown('''<style>.block-container{padding-top:1rem;max-width:1450px}h1,h2,h3{color:#084a82}div[data-testid="stMetric"]{border:1px solid #dce6ef;border-radius:12px;padding:12px;background:#f8fbff}div[data-testid="stVerticalBlockBorderWrapper"]{border-radius:12px} .stButton>button[kind="primary"]{background:#00815d;border:0}@media(max-width:700px){.block-container{padding:0.7rem}.stDataFrame{font-size:12px}}</style>''', unsafe_allow_html=True)
 st.title("CUSTOMER CARE DAY")
-st.caption("WE CARE. YOU DRIVE. | Admin Dashboard V4.4.6 | Pakistan Standard Time (PKT)")
+st.caption("WE CARE. YOU DRIVE. | Admin Dashboard V4.5.0 | Pakistan Standard Time (PKT)")
 
 required = ["SUPABASE_URL", "SUPABASE_SERVICE_ROLE_KEY", "ADMIN_PASSWORD"]
 missing = [key for key in required if not st.secrets.get(key)]
@@ -1138,6 +1138,94 @@ def bank_page():
         st.rerun()
     if game=='hse': hse_review_batches(bank)
 
+def test_readiness_findings(report):
+    """Return explicit findings; thresholds are advisory, never enable official play."""
+    bank=report['bank']; games=report['games']
+    blocks=[]; cautions=[]
+    cs=bank['cs_approved']; hse=bank['hse_unique_approved']
+    if cs<6: blocks.append('Customer Service needs at least six approved questions.')
+    if hse<2: blocks.append('HSE needs at least two distinct approved photographs.')
+    if 6<=cs<12: cautions.append('At least 12 approved questions are recommended for two consecutive events without repeats.')
+    if 2<=hse<4: cautions.append('At least four distinct approved photos are recommended for two consecutive events without repeats.')
+    if bank['hse_approved_rows']>bank['hse_usable_rows']: blocks.append('Some approved photos have missing images or empty/invalid hazard maps. Review them.')
+    if bank['hse_duplicate_photo_groups'] or bank['hse_duplicate_source_groups']: blocks.append('Duplicate approved photo identities found. Keep only one approved revision per photo.')
+    if bank['hse_over_limit']: blocks.append('At least one approved photo exceeds the 30-hazard limit.')
+    if bank['hse_less_than_two_hazards']: cautions.append('Some scenes have only one mapped hazard. Review whether their difficulty is suitable for fair competition.')
+    for code,name in [('cs','Customer Service'),('hse','HSE Hazard Hunt')]:
+        g=games[code]
+        if g['prior_players_short']: blocks.append(f"{name}: {g['prior_players_short']} previous participants would have too few eligible new items if they return.")
+        if g['repeat_players']: blocks.append(f"{name}: {g['repeat_players']} participants in this event received content from their last participation.")
+    if report['hse_same_event_repeat_players']: blocks.append('At least one player received the same photo identity twice within this event.')
+    return blocks,cautions
+
+def test_readiness_panel(event):
+    selected=event['id']
+    with st.expander('Pre-launch readiness & participation monitor',expanded=True):
+        st.caption('Read-only event audit. It does not generate attempts, modify scores or enable official play.')
+        cache_key='ccd_readiness_v450_'+selected
+        if st.button('Run / refresh readiness check',type='primary',key='ccd_run_readiness_'+selected):
+            try:
+                with st.spinner('Checking approved content, allocation history and participation…'):
+                    result=competition_rpc('ccd_admin_test_readiness',{'p_event':selected})
+                if not isinstance(result,dict) or result.get('event_id')!=selected:
+                    raise ValueError('Unexpected readiness response')
+                st.session_state[cache_key]=result
+            except Exception as exc:
+                st.session_state.pop(cache_key,None)
+                st.error('Readiness check failed. Verify that Phase F SQL is installed: '+str(exc))
+        r=st.session_state.get(cache_key)
+        if not r:
+            st.info('Run the check before enabling a test event, and again after employees finish.')
+            return
+        try:
+            checked=datetime.fromisoformat(r['checked_at'].replace('Z','+00:00')).astimezone(ZoneInfo('Asia/Karachi'))
+            st.caption(f'Snapshot: {checked:%d %b %Y, %H:%M:%S} PKT. Refresh after any bank or event change.')
+        except (ValueError,TypeError,KeyError):st.caption('Point-in-time snapshot. Refresh after any change.')
+        b=r['bank']; a=r['attendance']; games=r['games']
+        blocks,cautions=test_readiness_findings(r)
+        if blocks: st.error('Issues to resolve before a full test rollout')
+        elif cautions: st.warning('Minimum content checks passed; review the cautions below.')
+        else: st.success('Content capacity and recorded repeat checks passed.')
+        for m in blocks: st.write('• '+m)
+        for m in cautions: st.write('• '+m)
+        st.subheader('Content readiness')
+        c1,c2=st.columns(2)
+        c1.metric('Approved CS questions',f"{b['cs_approved']} / 200")
+        c2.metric('Distinct approved HSE photos',f"{b['hse_unique_approved']} / 50")
+        st.caption(f"Drafts awaiting approval: {b['cs_drafts']} questions • {b['hse_drafts']} photo records.")
+        if b['hse_min_hazards'] is not None:
+            st.caption(f"Hazards per usable photo: {b['hse_min_hazards']}–{b['hse_max_hazards']}. Each player receives six questions and two photos; scores remain normalized to 1000 per game.")
+        st.subheader('Participation in this test event')
+        c1,c2=st.columns(2)
+        c1.metric('Synchronized check-ins',a['checked_in'])
+        c2.metric('Employees with an allocation',a['participants'])
+        c1,c2=st.columns(2)
+        c1.metric('Completed both games',a['both_submitted'])
+        c2.metric('Completed one game',a['one_submitted'])
+        st.caption(f"{a['checked_in_no_attempt']} checked-in employees without an attempt • {a['no_submission']} allocated players without a submission.")
+        for tab,code in zip(st.tabs(['Customer Service','HSE Hazard Hunt']),['cs','hse']):
+            with tab:
+                g=games[code]
+                c1,c2=st.columns(2)
+                c1.metric('Allocated',g['allocated'])
+                c2.metric('Submitted',g['submitted'])
+                st.progress(g['submitted']/g['allocated'] if g['allocated'] else 0.0,text='Submission completion')
+                st.write(f"Not opened: **{g['not_opened']}**  |  Opened, time remaining: **{g['opened_pending']}**  |  Expired or event ended, no submission: **{g['expired_unsubmitted']}**")
+                st.markdown('**No-repeat allocation check**')
+                st.write(f"Previous participants assessed: **{g['prior_players']}**")
+                if g['min_available_after_exclusion'] is None:
+                    st.caption('No previous participation for this game before the selected event.')
+                else:
+                    st.write(f"Lowest remaining eligible bank count: **{g['min_available_after_exclusion']}** (requires {g['needed']}).")
+                    st.write(f"Previous participants with insufficient choices: **{g['prior_players_short']}**")
+                if g['allocated']:
+                    st.write(f"Actual repeat-content audit: **{g['repeat_players']}** affected players, **{g['repeated_items']}** repeated items.")
+                else: st.caption('No allocations yet; actual repeat audit is not exercised.')
+                if code=='hse':
+                    st.write(f"Players with the same photo identity twice in this event: **{r['hse_same_event_repeat_players']}**")
+        st.caption('Readiness checks are advisory. An administrator still needs to complete end-to-end and load testing. Official competition remains disabled.')
+
+
 workspace=st.sidebar.radio('Workspace',['Attendance','Champions League (TEST)','Question & Hazard Bank (TEST)'])
 if workspace=='Question & Hazard Bank (TEST)':
     try: bank_page()
@@ -1177,6 +1265,7 @@ if workspace == "Champions League (TEST)":
             event = by_id[selected]
             st.write("Status:", status(event), "| Allocation enabled:", event['allocation_test_enabled'])
             st.caption(f"{pkt(event['starts_at']):%d %b %Y %H:%M} – {pkt(event['ends_at']):%d %b %Y %H:%M} PKT")
+            test_readiness_panel(event)
             confirm = st.checkbox("Confirm allocation change", key="toggle_"+selected)
             if st.button("Disable test allocation" if event['allocation_test_enabled'] else "Enable test allocation", disabled=not confirm or bool(event.get('archived_at'))):
                 competition_rpc("ccd_admin_test_toggle", {"p_event":selected,"p_enabled":not event['allocation_test_enabled']})
