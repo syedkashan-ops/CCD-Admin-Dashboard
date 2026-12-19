@@ -7,10 +7,10 @@ import requests
 import streamlit as st
 import pydeck as pdk
 
-st.set_page_config(page_title="CCD | Admin V4.5.0", page_icon="📍", layout="wide", initial_sidebar_state="collapsed")
+st.set_page_config(page_title="CCD | Admin V4.6.0", page_icon="📍", layout="wide", initial_sidebar_state="collapsed")
 st.markdown('''<style>.block-container{padding-top:1rem;max-width:1450px}h1,h2,h3{color:#084a82}div[data-testid="stMetric"]{border:1px solid #dce6ef;border-radius:12px;padding:12px;background:#f8fbff}div[data-testid="stVerticalBlockBorderWrapper"]{border-radius:12px} .stButton>button[kind="primary"]{background:#00815d;border:0}@media(max-width:700px){.block-container{padding:0.7rem}.stDataFrame{font-size:12px}}</style>''', unsafe_allow_html=True)
 st.title("CUSTOMER CARE DAY")
-st.caption("WE CARE. YOU DRIVE. | Admin Dashboard V4.5.0 | Pakistan Standard Time (PKT)")
+st.caption("WE CARE. YOU DRIVE. | Admin Dashboard V4.6.0 | Pakistan Standard Time (PKT)")
 
 required = ["SUPABASE_URL", "SUPABASE_SERVICE_ROLE_KEY", "ADMIN_PASSWORD"]
 missing = [key for key in required if not st.secrets.get(key)]
@@ -1162,7 +1162,7 @@ def test_readiness_panel(event):
     selected=event['id']
     with st.expander('Pre-launch readiness & participation monitor',expanded=True):
         st.caption('Read-only event audit. It does not generate attempts, modify scores or enable official play.')
-        cache_key='ccd_readiness_v450_'+selected
+        cache_key='ccd_readiness_v460_'+selected
         if st.button('Run / refresh readiness check',type='primary',key='ccd_run_readiness_'+selected):
             try:
                 with st.spinner('Checking approved content, allocation history and participation…'):
@@ -1210,7 +1210,8 @@ def test_readiness_panel(event):
                 c1.metric('Allocated',g['allocated'])
                 c2.metric('Submitted',g['submitted'])
                 st.progress(g['submitted']/g['allocated'] if g['allocated'] else 0.0,text='Submission completion')
-                st.write(f"Not opened: **{g['not_opened']}**  |  Opened, time remaining: **{g['opened_pending']}**  |  Expired or event ended, no submission: **{g['expired_unsubmitted']}**")
+                st.write(f"Not opened: **{g['not_opened']}**  |  Opened, not submitted: **{g['opened_pending']}**  |  Expired or event ended, no submission: **{g['expired_unsubmitted']}**")
+                if g.get('provisional_timing_scores',0): st.warning(f"{g['provisional_timing_scores']} TEST scores use device-reported active timing. Speed bonus and rankings are provisional; offline timing cannot be independently verified.")
                 st.markdown('**No-repeat allocation check**')
                 st.write(f"Previous participants assessed: **{g['prior_players']}**")
                 if g['min_available_after_exclusion'] is None:
@@ -1223,7 +1224,7 @@ def test_readiness_panel(event):
                 else: st.caption('No allocations yet; actual repeat audit is not exercised.')
                 if code=='hse':
                     st.write(f"Players with the same photo identity twice in this event: **{r['hse_same_event_repeat_players']}**")
-        st.caption('Readiness checks are advisory. An administrator still needs to complete end-to-end and load testing. Official competition remains disabled.')
+        st.caption('For active-time games, pending counts do not imply remaining time; offline attempts are not polled. Readiness checks are advisory. An administrator still needs to complete end-to-end and load testing. Official competition remains disabled.')
 
 
 workspace=st.sidebar.radio('Workspace',['Attendance','Champions League (TEST)','Question & Hazard Bank (TEST)'])
