@@ -7,10 +7,10 @@ import requests
 import streamlit as st
 import pydeck as pdk
 
-st.set_page_config(page_title="CCD | Admin V4.8.0", page_icon="📍", layout="wide", initial_sidebar_state="collapsed")
+st.set_page_config(page_title="CCD | Admin V4.9.0", page_icon="📍", layout="wide", initial_sidebar_state="collapsed")
 st.markdown('''<style>.block-container{padding-top:1rem;max-width:1450px}h1,h2,h3{color:#084a82}div[data-testid="stMetric"]{border:1px solid #dce6ef;border-radius:12px;padding:12px;background:#f8fbff}div[data-testid="stVerticalBlockBorderWrapper"]{border-radius:12px} .stButton>button[kind="primary"]{background:#00815d;border:0}@media(max-width:700px){.block-container{padding:0.7rem}.stDataFrame{font-size:12px}}</style>''', unsafe_allow_html=True)
 st.title("CUSTOMER CARE DAY")
-st.caption("WE CARE. YOU DRIVE. | Admin Dashboard V4.8.0 | Pakistan Standard Time (PKT)")
+st.caption("WE CARE. YOU DRIVE. | Admin Dashboard V4.9.0 | Pakistan Standard Time (PKT)")
 
 required = ["SUPABASE_URL", "SUPABASE_SERVICE_ROLE_KEY", "ADMIN_PASSWORD"]
 missing = [key for key in required if not st.secrets.get(key)]
@@ -1178,7 +1178,7 @@ def estimate_test_traffic(traffic, employees):
 def test_readiness_panel(event):
     selected=event['id']
     with st.expander('Pre-launch readiness & participation monitor',expanded=True):
-        st.caption('Read-only event audit. Fresh content checks also run on the server before enabling test allocation. Official play remains disabled.')
+        st.caption('Read-only event audit. Fresh content checks also run on the server before enabling allocation. Active timing remains provisional for every event.')
         cache_key='ccd_readiness_v470_'+selected
         if st.button('Run / refresh readiness check',type='primary',key='ccd_run_readiness_'+selected):
             try:
@@ -1228,7 +1228,7 @@ def test_readiness_panel(event):
                 c2.metric('Submitted',g['submitted'])
                 st.progress(g['submitted']/g['allocated'] if g['allocated'] else 0.0,text='Submission completion')
                 st.write(f"Not opened: **{g['not_opened']}**  |  Opened, not submitted: **{g['opened_pending']}**  |  Expired or event ended, no submission: **{g['expired_unsubmitted']}**")
-                if g.get('provisional_timing_scores',0): st.warning(f"{g['provisional_timing_scores']} TEST scores use device-reported active timing. Speed bonus and rankings are provisional; offline timing cannot be independently verified.")
+                if g.get('provisional_timing_scores',0): st.warning(f"{g['provisional_timing_scores']} scores use device-reported active timing. Speed bonus and rankings are provisional; offline timing cannot be independently verified.")
                 st.markdown('**No-repeat allocation check**')
                 st.write(f"Previous participants assessed: **{g['prior_players']}**")
                 if g['min_available_after_exclusion'] is None:
@@ -1257,7 +1257,7 @@ def test_readiness_panel(event):
         if audit.get('breakdown_missing',0):
             st.warning(f"{audit['breakdown_missing']} score records have no stored assessment/bonus breakdown (may be legacy).")
         if audit.get('provisional_timing',0):
-            st.warning('Offline device-reported timing is not independently verifiable. Scores and timings remain TEST ONLY.')
+            st.warning('Offline device-reported timing is not independently verifiable. The speed bonus and timing-based rankings remain provisional.')
         st.subheader('Rollout traffic estimate')
         target=st.number_input('Expected participating employees',min_value=1,max_value=10000,value=1100,step=100,key='ccd_rollout_target_'+selected)
         traffic=estimate_test_traffic(r.get('traffic',{}),target)
@@ -1268,7 +1268,7 @@ def test_readiness_panel(event):
         c1.metric('Average HSE photo traffic',f"{traffic['expected_photo_mb']:.1f} MB")
         c2.metric('Largest-pair traffic bound',f"{traffic['max_photo_mb']:.1f} MB")
         st.caption('Estimate assumes every employee plays both games and downloads each allocated game once. Photo traffic counts base64 image text only; excludes other JSON, attendance, rankings, retries and protocol overhead. This is not a measured server capacity test.')
-        st.caption('No per-answer network requests in V4.6.2. Run a controlled pilot before ramping up. Pending progress on offline phones cannot be counted by the server. Official competition remains disabled.')
+        st.caption('No per-answer network requests. Run a controlled pilot before ramping up. Pending progress on offline phones cannot be counted by the server.')
 
 
 def load_test_page():
@@ -1286,7 +1286,7 @@ def load_test_page():
         st.error('Benchmark unavailable. Run Phase I V4.8.0 SQL first: '+str(exc))
         return
     if status['enabled_test_events']:
-        st.error('Disable current and scheduled TEST events before running the benchmark.')
+        st.error('Disable current and scheduled events (TEST or official) before running the benchmark.')
     if status['active_runs']:
         st.warning('A benchmark is already active. Do not start another.')
     if status['expired_runs']:
@@ -1355,10 +1355,52 @@ def load_test_page():
         if report['error_counts']: st.write('Error counts:',report['error_counts'])
         st.caption('Response traffic is decoded response body size; it is not billed transfer or total network bandwidth. All reports are session-local; download before leaving. No photo data or employee identifiers are included.')
         st.download_button('Download performance report (JSON)',json.dumps(report,indent=2),file_name=f'CCD_Load_Test_{stage}_Employees.json',mime='application/json')
-    st.info('Official competition remains disabled. Passing this benchmark does not certify full employee concurrency or verify offline device-reported timing.')
+    st.info('No competition allocation is allowed during an active benchmark. Passing this benchmark does not certify full employee concurrency or verify offline device-reported timing.')
 
 
-workspace=st.sidebar.radio('Workspace',['Attendance','Champions League (TEST)','Question & Hazard Bank (TEST)','Load Test (TEST)'])
+def rollout_panel(event):
+    eid=event['id']
+    if 'official_v490' not in event:
+        st.error('Install Phase J V4.9.0 SQL before using rollout controls.')
+        return False
+    official=event['official_v490']
+    closed=bool(event.get('archived_at')) or datetime.fromisoformat(event['ends_at'].replace('Z','+00:00'))<=datetime.now(timezone.utc)
+    with st.expander('Rollout & official-event controls',expanded=True):
+        st.write('Event mode: **'+('OFFICIAL — timing provisional' if official else 'TEST ONLY')+'**')
+        if official:
+            st.warning('Accuracy + speed scoring is unchanged. Accuracy is scored on the server; active time is reported by the phone. Speed bonus and rankings are provisional and must be reviewed before awards.')
+        else:
+            st.caption('Existing TEST records cannot become official. Prepare only a new, disabled event with no attempts, after reviewing the entire approved question/photo bank.')
+            if not event['allocation_test_enabled'] and not closed:
+                reviewed=st.checkbox('I approve the existing bank for official use and accept provisional device-reported timing, including speed bonus and ranking tie-breaks.',key='ccd_official_confirm_'+eid)
+                typed=st.text_input('Type PREPARE OFFICIAL to confirm',key='ccd_official_type_'+eid)
+                if st.button('Prepare official event (still disabled)',disabled=not reviewed or typed!='PREPARE OFFICIAL',key='ccd_official_prepare_'+eid):
+                    competition_rpc('ccd_admin_prepare_official_v490',{'p_event':eid,'p_confirmation':'APPROVE BANK AND PROVISIONAL TIMING'})
+                    st.rerun()
+        c1,c2=st.columns(2)
+        c1.metric('Participation groups admitted',f"{event['rollout_percent_v490']}%")
+        c2.metric('Game download transaction limit',event['download_slots_v490'])
+        if event['rollout_paused_v490']: st.warning('NEW games paused. Existing attempts can resume and submit within the event window, provided allocation remains enabled.')
+        else: st.info('New games allowed for the admitted groups while allocation is enabled.')
+        st.caption('Employee groups are stable throughout an event; percentages are approximate, not exact employee counts. Increase gradually: 10%, 25%, 50%, 75%, 100%. The cap limits expensive database game setup, not all HTTP requests or active phones.')
+        if not closed:
+            options=[10,25,50,75,100]
+            if official and event['allocation_test_enabled']:
+                options=[n for n in options if n>=event['rollout_percent_v490']]
+            with st.form('ccd_rollout_settings_'+eid):
+                pct=st.selectbox('Admission wave (%)',options,index=options.index(event['rollout_percent_v490']))
+                slots=st.selectbox('Concurrent database game setups',[5,10,20],index=[5,10,20].index(event['download_slots_v490']))
+                paused=st.checkbox('Pause new game starts (do not disable allocation)',value=event['rollout_paused_v490'])
+                if st.form_submit_button('Apply rollout settings'):
+                    competition_rpc('ccd_admin_set_rollout_v490',{'p_event':eid,'p_percent':pct,'p_paused':paused,'p_slots':slots})
+                    st.rerun()
+            st.caption('Pause is preferred over disabling allocation during a live event. Disabling allocation blocks unsynchronized submissions; synchronize before disabling. Players also must synchronize before the event ends.')
+        if official:
+            st.caption('Recommended content targets: 200 questions and 50 distinct HSE photos. Review readiness and remaining draft photos before opening the first wave. Existing TEST results remain separate.')
+    return True
+
+
+workspace=st.sidebar.radio('Workspace',['Attendance','Champions League','Question & Hazard Bank (TEST)','Load Test (TEST)'])
 if workspace=='Load Test (TEST)':
     load_test_page()
     st.stop()
@@ -1368,16 +1410,16 @@ if workspace=='Question & Hazard Bank (TEST)':
     except Exception as exc: st.error('Content operation failed: '+str(exc))
     st.stop()
 
-if workspace == "Champions League (TEST)":
-    st.header("CCD Champions League — TEST ONLY")
-    st.warning("Official competition remains disabled. All scores shown here are test scores. Android V4.6.2 or later is required for test gameplay.")
+if workspace == "Champions League":
+    st.header("CCD Champions League")
+    st.warning("Official events require Android V4.9.0 or later. TEST and official scores are stored separately by event; timing and speed-based rankings remain provisional.")
     try:
         events = competition_rpc("ccd_admin_test_events", {})
         with st.form("new_test_event"):
-            title = st.text_input("Test event title")
+            title = st.text_input("Event title")
             start = st.text_input("Start (PKT)", placeholder="2026-12-15 09:00")
             end = st.text_input("End (PKT)", placeholder="2026-12-15 18:00")
-            if st.form_submit_button("Create disabled test event"):
+            if st.form_submit_button("Create disabled event"):
                 tz = ZoneInfo("Asia/Karachi")
                 s = datetime.strptime(start,"%Y-%m-%d %H:%M").replace(tzinfo=tz)
                 e = datetime.strptime(end,"%Y-%m-%d %H:%M").replace(tzinfo=tz)
@@ -1397,14 +1439,17 @@ if workspace == "Champions League (TEST)":
         visible = [ev for ev in events if show_archived or not ev.get("archived_at")]
         if visible:
             by_id = {ev['id']:ev for ev in visible}
-            selected = st.selectbox("Test event", list(by_id), format_func=lambda k: f"{by_id[k]['title']} | {pkt(by_id[k]['starts_at']):%d %b %Y %H:%M} PKT | {status(by_id[k])} | {k[:8]}")
+            selected = st.selectbox("Event", list(by_id), format_func=lambda k: f"{'OFFICIAL' if by_id[k].get('official_v490') else 'TEST'} | {by_id[k]['title']} | {pkt(by_id[k]['starts_at']):%d %b %Y %H:%M} PKT | {status(by_id[k])} | {k[:8]}")
             event = by_id[selected]
             st.write("Status:", status(event), "| Allocation enabled:", event['allocation_test_enabled'])
             st.caption(f"{pkt(event['starts_at']):%d %b %Y %H:%M} – {pkt(event['ends_at']):%d %b %Y %H:%M} PKT")
             test_readiness_panel(event)
-            confirm = st.checkbox("Confirm TEST allocation change (all players use V4.6.2 or later)", key="toggle_"+selected)
-            if st.button("Disable test allocation" if event['allocation_test_enabled'] else "Enable test allocation", disabled=not confirm or bool(event.get('archived_at'))):
-                competition_rpc("ccd_admin_test_toggle", {"p_event":selected,"p_enabled":not event['allocation_test_enabled']})
+            controls_ready=rollout_panel(event)
+            official=event.get('official_v490',False)
+            active=event['allocation_test_enabled']
+            confirm=st.checkbox("Confirm all pending submissions are synchronized before disabling" if active else ("Confirm official launch: all players have V4.9.0+, bank reviewed and provisional timing accepted" if official else "Confirm TEST allocation change (V4.6.2 or later)"), key="toggle_"+selected)
+            if st.button("Disable allocation" if active else ("Enable official allocation" if official else "Enable TEST allocation"), disabled=not controls_ready or not confirm or bool(event.get('archived_at'))):
+                competition_rpc("ccd_admin_test_toggle", {"p_event":selected,"p_enabled":not active})
                 st.rerun()
             def manage(action, title=None, start=None, end=None):
                 competition_rpc("ccd_admin_test_manage", {"p_event":selected,"p_action":action,"p_title":title,"p_start":start,"p_end":end})
@@ -1425,10 +1470,17 @@ if workspace == "Champions League (TEST)":
                     if st.button("Archive event (preserve history)"): manage("archive")
                     typed = st.text_input("Type DELETE to permanently remove this empty event", key="delete_"+selected)
                     if st.button("Permanently delete event", disabled=typed!="DELETE"): manage("delete")
-            df = pd.DataFrame(competition_rpc("ccd_admin_test_report", {"p_event":event['id']}))
-            if df.empty:
-                st.info("No submitted test results")
+            report_key='ccd_event_results_v490_'+selected
+            if st.button("Load / refresh rankings",key="ccd_rank_refresh_"+selected):
+                st.session_state[report_key]={"rows":competition_rpc("ccd_admin_test_report", {"p_event":event['id']}),"at":datetime.now(ZoneInfo('Asia/Karachi')).strftime('%d %b %Y, %H:%M:%S PKT')}
+            snapshot=st.session_state.get(report_key)
+            df=pd.DataFrame(snapshot['rows']) if snapshot else pd.DataFrame()
+            if not snapshot:
+                st.info("Load rankings when needed; no automatic polling.")
+            elif df.empty:
+                st.info("No submitted results at snapshot time.")
             else:
+                st.caption("Ranking snapshot: "+snapshot['at']+". Refresh manually for current results. Speed and timing-based rankings are provisional.")
                 for tab, rank in zip(st.tabs(["Combined","HSE Hazard","Customer Service"]), ["combined_rank","hse_rank","cs_rank"]):
                     with tab:
                         view = df[df[rank].notna()].sort_values(rank).copy()
@@ -1438,10 +1490,12 @@ if workspace == "Champions League (TEST)":
                 with pd.ExcelWriter(buf, engine="openpyxl") as writer:
                     for sheet, rank in [("Combined","combined_rank"),("HSE","hse_rank"),("Customer Service","cs_rank")]:
                         safe = df[df[rank].notna()].sort_values(rank).copy()
+                        safe['Event mode']='OFFICIAL' if official else 'TEST'
+                        safe['Timing & rankings']='Provisional device-reported active time'
                         for col in ['employee_name','employee_code']:
                             safe[col] = safe[col].map(lambda x: "'"+str(x) if str(x).startswith(('=','+','-','@','\t','\r')) else str(x))
                         safe.to_excel(writer,sheet_name=sheet,index=False)
-                st.download_button("Download test results Excel",buf.getvalue(),"CCD_TEST_results.xlsx")
+                st.download_button("Download results Excel",buf.getvalue(),("CCD_OFFICIAL_PROVISIONAL_" if official else "CCD_TEST_")+selected[:8]+"_results.xlsx")
     except Exception as exc:
         st.error("Competition operation failed: "+str(exc))
     st.stop()
