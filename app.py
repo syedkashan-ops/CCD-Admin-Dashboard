@@ -7,10 +7,10 @@ import requests
 import streamlit as st
 import pydeck as pdk
 
-st.set_page_config(page_title="CCD | Admin V4.10.0", page_icon="📍", layout="wide", initial_sidebar_state="collapsed")
+st.set_page_config(page_title="CCD | Admin V4.11.0", page_icon="📍", layout="wide", initial_sidebar_state="collapsed")
 st.markdown('''<style>.block-container{padding-top:1rem;max-width:1450px}h1,h2,h3{color:#084a82}div[data-testid="stMetric"]{border:1px solid #dce6ef;border-radius:12px;padding:12px;background:#f8fbff}div[data-testid="stVerticalBlockBorderWrapper"]{border-radius:12px} .stButton>button[kind="primary"]{background:#00815d;border:0}@media(max-width:700px){.block-container{padding:0.7rem}.stDataFrame{font-size:12px}}</style>''', unsafe_allow_html=True)
 st.title("CUSTOMER CARE DAY")
-st.caption("WE CARE. YOU DRIVE. | Admin Dashboard V4.10.0 | Pakistan Standard Time (PKT)")
+st.caption("WE CARE. YOU DRIVE. | Admin Dashboard V4.11.0 | Pakistan Standard Time (PKT)")
 
 required = ["SUPABASE_URL", "SUPABASE_SERVICE_ROLE_KEY", "ADMIN_PASSWORD"]
 missing = [key for key in required if not st.secrets.get(key)]
@@ -39,7 +39,7 @@ with st.sidebar:
     if st.button("Sign out", use_container_width=True):
         st.session_state.admin_ok = False
         for k in list(st.session_state):
-            if k.startswith(("ccd_k_snapshot_","ccd_k_export_")): st.session_state.pop(k,None)
+            if k.startswith(("ccd_k_snapshot_","ccd_k_export_","ccd_l_preflight_")): st.session_state.pop(k,None)
         st.rerun()
     if st.button("Refresh from Supabase", use_container_width=True):
         st.cache_data.clear()
@@ -1360,12 +1360,115 @@ def load_test_page():
     st.info('No competition allocation is allowed during an active benchmark. Passing this benchmark does not certify full employee concurrency or verify offline device-reported timing.')
 
 
+# Phase L: explicit initial authorization, independent of the Android/player flow.
+LAUNCH_WAVES = [10,25,50,75,100]
+
+def ccd_l_wave_options(event):
+    if not event.get('official_v490'):
+        return LAUNCH_WAVES.copy()
+    if not event.get('launch_opened_at_v4110'):
+        return [10]
+    current=event['rollout_percent_v490']
+    i=LAUNCH_WAVES.index(current)
+    return LAUNCH_WAVES[i:i+(2 if event['allocation_test_enabled'] and not event['rollout_paused_v490'] else 1)]
+
+def ccd_l_launch_panel(event,events):
+    """Returns whether the first official enable is authorized; the DB rechecks it."""
+    eid=event['id']
+    if 'launch_approved_at_v4110' not in event:
+        st.error('Install Phase L V4.11.0 SQL before using official launch controls.')
+        return False
+    if not event.get('official_v490'):
+        st.info('TEST mode. For the live competition, create a separate disabled event, then use Prepare official event. TEST results will stay separate.')
+        return True
+    with st.expander('Production launch checklist',expanded=True):
+        if event.get('launch_opened_at_v4110'):
+            st.success('Initial activation recorded: '+ccd_pk_time(event['launch_opened_at_v4110']))
+            approval=event.get('launch_approval_v4110') or {}
+            st.caption(f"Approved bank at launch: {approval.get('cs_approved','—')} questions, {approval.get('hse_unique_approved','—')} distinct photos. TEST pilot: {approval.get('pilot_both_submitted','—')} employees submitted both games.")
+            st.write('Review the competition report and server responsiveness before opening the next wave. Pause new starts if errors or slow downloads appear. The approved bank is frozen until the event ends; draft uploads remain available.')
+            st.caption('Keep allocation enabled for pending submissions and remind players to synchronize before the scheduled end. Area/Division mapping is optional.')
+            return True
+        if event.get('archived_at') or event.get('finalized_at_v4100') or datetime.fromisoformat(event['ends_at'].replace('Z','+00:00'))<=datetime.now(timezone.utc):
+            st.info('This event cannot be launched.')
+            return False
+        st.caption('Authorize only a new, disabled, official event. The server verifies current bank readiness and a completed TEST pilot; approval does not enable allocation or admit players.')
+        approved=event.get('launch_approved_at_v4110')
+        if approved:
+            st.success('Launch checklist authorized on '+ccd_pk_time(approved)+'. First activation remains paused until you explicitly release it.')
+            st.caption('Changes to the approved bank or event details invalidate this authorization at activation. Refresh and authorize again if anything changed.')
+        key='ccd_l_preflight_'+eid
+        if st.button('Run / refresh launch preflight',type='primary',key='ccd_l_refresh_'+eid):
+            try:
+                with st.spinner('Checking event and approved bank…'):
+                    report=competition_rpc('ccd_admin_launch_preflight_v4110',{'p_event':eid})
+                if not isinstance(report,dict) or report.get('event_id')!=eid:
+                    raise ValueError('Unexpected launch preflight response.')
+                st.session_state[key]=report
+            except Exception as exc:
+                st.session_state.pop(key,None)
+                st.error('Preflight failed: '+str(exc))
+        r=st.session_state.get(key)
+        if r is None:
+            return bool(approved)
+        st.caption('Preflight snapshot: '+ccd_pk_time(r['checked_at']))
+        b=r['bank']
+        st.metric('Approved CS questions',f"{b['cs_approved']} / 200")
+        st.metric('Distinct approved HSE photos',f"{b['hse_unique_approved']} / 50")
+        if r['blockers']:
+            st.error('Resolve these before authorizing:')
+            for problem in r['blockers']: st.write('• '+problem)
+            return False
+        st.success('Minimum content and allocation-history checks passed.')
+        if r['shortfall']:
+            st.warning('Recommended bank targets are not fully met. More approved, genuinely distinct photos/questions improve variety. Explicitly acknowledge this shortfall if proceeding.')
+        if approved and r.get('approval_current'):
+            st.success('Authorization matches the reviewed bank and event details.')
+            return True
+        if approved:
+            st.warning('Authorization is stale. Reauthorize after reviewing the current bank and schedule.')
+        pilots=[e for e in events if e['id']!=eid and not e.get('official_v490') and not e.get('allocation_test_enabled')
+                and datetime.fromisoformat(e['starts_at'].replace('Z','+00:00'))<datetime.fromisoformat(event['starts_at'].replace('Z','+00:00'))]
+        if not pilots:
+            st.info('Create and run a previous TEST pilot first, with both games submitted by at least one real employee. Finish synchronization and disable the pilot before returning.')
+            return False
+        lookup={e['id']:e for e in pilots}
+        formkey='ccd_l_check_'+eid+'_'+r['checked_at']
+        with st.form(formkey):
+            pilot=st.selectbox('Previous disabled TEST pilot',list(lookup),format_func=lambda p:f"{lookup[p]['title']} | {ccd_pk_time(lookup[p]['starts_at'])} | {p[:8]}")
+            checks={}
+            checks['bank_reviewed']=st.checkbox('I reviewed the approved question bank, photo hazards, corrective actions and image rights.')
+            checks['pilot_verified']=st.checkbox('I verified both games on real phones, including switching to Attendance/another app, reopening, offline play and successful score synchronization. A multi-device pilot is recommended.')
+            checks['apk_distributed']=st.checkbox('The working Android V4.9.0 or later APK is distributed and verified for the official participants.')
+            checks['timing_accepted']=st.checkbox('I accept accuracy + speed scoring with provisional phone-reported active timing and ranking tie-breaks.')
+            checks['deadline_communicated']=st.checkbox('Employees know they must synchronize both games before the event ends. I will monitor waves and avoid bank edits during play.')
+            if r['shortfall']:
+                checks['shortfall_ack']=st.checkbox('I acknowledge the content target shortfall and accept the smaller bank for this event.')
+            else: checks['shortfall_ack']=False
+            typed=st.text_input('Type AUTHORIZE OFFICIAL LAUNCH to confirm')
+            if st.form_submit_button('Authorize launch (keep allocation disabled)',type='primary'):
+                if typed!='AUTHORIZE OFFICIAL LAUNCH' or not all(checks[k] for k in ('bank_reviewed','pilot_verified','apk_distributed','timing_accepted','deadline_communicated')) or (r['shortfall'] and not checks['shortfall_ack']):
+                    st.error('Complete all required confirmations first.')
+                else:
+                    try:
+                        competition_rpc('ccd_admin_launch_authorize_v4110',{'p_event':eid,'p_pilot':pilot,'p_bank_digest':r['bank_digest'],
+                            'p_config_digest':r['config_digest'],'p_checks':checks,'p_confirmation':typed})
+                        st.session_state.pop(key,None)
+                        st.rerun()
+                    except Exception as exc:
+                        st.error('Authorization not saved: '+str(exc))
+        st.caption('Approval starts with 10% admission, 10 game setup slots and new starts paused. It does not activate the event. The approved bank is frozen after activation until the event ends.')
+        return False
+
 def rollout_panel(event):
     eid=event['id']
     if 'official_v490' not in event:
         st.error('Install Phase J V4.9.0 SQL before using rollout controls.')
         return False
     official=event['official_v490']
+    if 'launch_approved_at_v4110' not in event:
+        st.error('Install Phase L V4.11.0 SQL before using rollout controls.')
+        return False
     closed=bool(event.get('archived_at')) or datetime.fromisoformat(event['ends_at'].replace('Z','+00:00'))<=datetime.now(timezone.utc)
     with st.expander('Rollout & official-event controls',expanded=True):
         st.write('Event mode: **'+('OFFICIAL — timing provisional' if official else 'TEST ONLY')+'**')
@@ -1386,16 +1489,26 @@ def rollout_panel(event):
         else: st.info('New games allowed for the admitted groups while allocation is enabled.')
         st.caption('Employee groups are stable throughout an event; percentages are approximate, not exact employee counts. Increase gradually: 10%, 25%, 50%, 75%, 100%. The cap limits expensive database game setup, not all HTTP requests or active phones.')
         if not closed:
-            options=[10,25,50,75,100]
-            if official and event['allocation_test_enabled']:
-                options=[n for n in options if n>=event['rollout_percent_v490']]
-            with st.form('ccd_rollout_settings_'+eid):
-                pct=st.selectbox('Admission wave (%)',options,index=options.index(event['rollout_percent_v490']))
-                slots=st.selectbox('Concurrent database game setups',[5,10,20],index=[5,10,20].index(event['download_slots_v490']))
-                paused=st.checkbox('Pause new game starts (do not disable allocation)',value=event['rollout_paused_v490'])
+            options=ccd_l_wave_options(event)
+            first_official=official and not event.get('launch_opened_at_v4110')
+            slot_choices=[5,10] if first_official else [5,10,20]
+            with st.form(f"ccd_rollout_settings_{eid}_{event['rollout_percent_v490']}_{event['rollout_paused_v490']}"):
+                pct=st.selectbox('Admission wave (%)',options,index=options.index(event['rollout_percent_v490']) if event['rollout_percent_v490'] in options else 0)
+                slots=st.selectbox('Concurrent database game setups',slot_choices,index=slot_choices.index(event['download_slots_v490']) if event['download_slots_v490'] in slot_choices else 0)
+                paused=st.checkbox('Pause new game starts (do not disable allocation)',value=True if first_official else event['rollout_paused_v490'],disabled=first_official)
+                reviewed=st.checkbox('I checked recent game downloads, errors, submissions and server responsiveness before releasing or advancing this wave.') if official and not first_official else False
                 if st.form_submit_button('Apply rollout settings'):
-                    competition_rpc('ccd_admin_set_rollout_v490',{'p_event':eid,'p_percent':pct,'p_paused':paused,'p_slots':slots})
-                    st.rerun()
+                    releasing=not paused and event['rollout_paused_v490']
+                    advancing=pct>event['rollout_percent_v490']
+                    if official and advancing and paused:
+                        st.error('Advance a running wave or pause separately; do not do both at once.')
+                    elif official and not first_official and (releasing or advancing) and not reviewed:
+                        st.error('Confirm the operational health check before releasing or increasing admission.')
+                    else:
+                        competition_rpc('ccd_admin_set_rollout_v490',{'p_event':eid,'p_percent':pct,'p_paused':paused,'p_slots':slots})
+                        st.rerun()
+            if first_official:
+                st.caption('The first official wave must stay paused at 10% until the launch checklist is authorized and allocation explicitly enabled.')
             st.caption('Pause is preferred over disabling allocation during a live event. Disabling allocation blocks unsynchronized submissions; synchronize before disabling. Players also must synchronize before the event ends.')
         if official:
             st.caption('Recommended content targets: 200 questions and 50 distinct HSE photos. Review readiness and remaining draft photos before opening the first wave. Existing TEST results remain separate.')
@@ -1620,7 +1733,8 @@ def ccd_k_monitor(event):
                 completed=int((df.checked_in & df.submitted_games.eq(2)).sum())
                 st.progress(completed/total,text=f'Both games submitted: {completed}/{total} synchronized checked-in employees')
             st.caption('A game with a zero score is a submitted game. A missing submission could reflect offline play; the server cannot determine the phone\'s unsynchronized state.')
-            tabs=st.tabs(['Employees','Rankings & top performers','Area / Division'])
+            has_mapping=bool(snap.get('mapping_count',0))
+            tabs=st.tabs(['Employees','Rankings & top performers']+(['Area / Division'] if has_mapping else []))
             with tabs[0]:
                 search=st.text_input('Search employee name or code',key='ccd_k_search_'+eid).strip().casefold()
                 completion=st.selectbox('Completion filter',['All','Both games submitted','One game submitted','No submitted games'],key='ccd_k_completion_'+eid)
@@ -1642,23 +1756,24 @@ def ccd_k_monitor(event):
                     st.caption('These are ranked results, not confirmed award winners. Existing combined ranking includes partial submissions; review completion and timing before awards.')
                     limit=st.selectbox('Show rankings',[10,25,50,100,'All'],key='ccd_k_limit_'+eid)
                     st.dataframe(ranked if limit=='All' else ranked.head(limit),hide_index=True,use_container_width=True)
-            with tabs[2]:
-                st.write(f"Mapping coverage: {int(df.mapped.sum()):,}/{len(df):,} observed employees; {snap.get('mapping_count',0):,} total uploaded assignments.")
-                st.caption('Unmapped employees remain in overall rankings but are excluded from division/area rankings. Areas are grouped within their division.')
-                if not df.mapped.any():
-                    st.info('Upload an employee assignment master below to enable regional rankings.')
-                else:
-                    scope=st.radio('Group by',['division','area'],format_func=str.title,horizontal=True,key='ccd_k_scope_'+eid)
-                    st.dataframe(ccd_k_group_summary(df,scope),hide_index=True,use_container_width=True)
-                    mapped=df.loc[df.mapped]
-                    divisions=sorted(mapped.division.unique().tolist())
-                    division=st.selectbox('Division',divisions,key='ccd_k_division_'+eid)
-                    group=mapped.loc[mapped.division==division]
-                    if scope=='area':
-                        area=st.selectbox('Area',sorted(group.area.unique().tolist()),key='ccd_k_area_'+eid)
-                        group=group.loc[group.area==area]
-                    regional_game=st.selectbox('Regional game',['combined','cs','hse'],format_func=lambda g:{'combined':'Combined','cs':'Customer Service','hse':'HSE'}[g],key='ccd_k_regional_game_'+eid)
-                    st.dataframe(ccd_k_rank_table(group,regional_game,scope),hide_index=True,use_container_width=True)
+            if has_mapping:
+                with tabs[2]:
+                    st.write(f"Mapping coverage: {int(df.mapped.sum()):,}/{len(df):,} observed employees; {snap.get('mapping_count',0):,} total uploaded assignments.")
+                    st.caption('Unmapped employees remain in overall rankings but are excluded from division/area rankings. Areas are grouped within their division.')
+                    if not df.mapped.any():
+                        st.info('Upload an employee assignment master below to enable regional rankings.')
+                    else:
+                        scope=st.radio('Group by',['division','area'],format_func=str.title,horizontal=True,key='ccd_k_scope_'+eid)
+                        st.dataframe(ccd_k_group_summary(df,scope),hide_index=True,use_container_width=True)
+                        mapped=df.loc[df.mapped]
+                        divisions=sorted(mapped.division.unique().tolist())
+                        division=st.selectbox('Division',divisions,key='ccd_k_division_'+eid)
+                        group=mapped.loc[mapped.division==division]
+                        if scope=='area':
+                            area=st.selectbox('Area',sorted(group.area.unique().tolist()),key='ccd_k_area_'+eid)
+                            group=group.loc[group.area==area]
+                        regional_game=st.selectbox('Regional game',['combined','cs','hse'],format_func=lambda g:{'combined':'Combined','cs':'Customer Service','hse':'HSE'}[g],key='ccd_k_regional_game_'+eid)
+                        st.dataframe(ccd_k_rank_table(group,regional_game,scope),hide_index=True,use_container_width=True)
             if st.button('Prepare full Excel report',key='ccd_k_make_excel_'+eid):
                 try:
                     st.session_state[xkey]=ccd_k_workbook(snap,df)
@@ -1668,7 +1783,7 @@ def ccd_k_monitor(event):
                     file_name=f"CCD_{'OFFICIAL_PROVISIONAL' if snap['official'] else 'TEST'}_{'FINAL' if locked else 'SNAPSHOT'}_{eid[:8]}.xlsx",
                     mime='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',key='ccd_k_download_'+eid)
     if not locked and not event.get('archived_at'):
-        with st.expander('Employee Area / Division mapping'):
+        with st.expander('Optional employee Area / Division mapping'):
             st.caption('Optional: one row per employee code, with actual Division and Area. Upload before allocation is enabled or after the event ends. Format employee codes as text to retain leading zeros.')
             st.download_button('Download CSV mapping template','Employee Code,Division,Area\n',
                 file_name='CCD_Employee_Area_Division_Template.csv',mime='text/csv',key='ccd_k_template_'+eid)
@@ -1753,16 +1868,20 @@ if workspace == "Champions League":
             event = by_id[selected]
             st.write("Status:", status(event), "| Allocation enabled:", event['allocation_test_enabled'])
             st.caption(f"{pkt(event['starts_at']):%d %b %Y %H:%M} – {pkt(event['ends_at']):%d %b %Y %H:%M} PKT")
-            ccd_k_monitor(event)
-            test_readiness_panel(event)
             controls_ready=rollout_panel(event) if not event.get("finalized_at_v4100") else False
+            launch_ready=ccd_l_launch_panel(event,events) if not event.get("finalized_at_v4100") else False
             official=event.get('official_v490',False)
             active=event['allocation_test_enabled']
+            ended=pkt(event['ends_at'])<=datetime.now(tz)
             if not event.get("finalized_at_v4100"):
-                confirm=st.checkbox("Confirm all pending submissions are synchronized before disabling" if active else ("Confirm official launch: all players have V4.9.0+, bank reviewed and provisional timing accepted" if official else "Confirm TEST allocation change (V4.6.2 or later)"), key="toggle_"+selected)
-                if st.button("Disable allocation" if active else ("Enable official allocation" if official else "Enable TEST allocation"), disabled=not controls_ready or not confirm or bool(event.get('archived_at'))):
+                confirm=st.checkbox("Confirm all pending submissions are synchronized before disabling" if active else ("Confirm official activation (first activation keeps new starts paused)" if official else "Confirm TEST allocation change (V4.6.2 or later)"), key="toggle_"+selected+'_'+str(active))
+                if st.button("Disable allocation" if active else ("Enable official allocation (first wave paused)" if official and not event.get('launch_opened_at_v4110') else "Enable official allocation" if official else "Enable TEST allocation"),
+                             disabled=not confirm or bool(event.get('archived_at')) or (not active and (not controls_ready or not launch_ready or ended))):
                     competition_rpc("ccd_admin_test_toggle", {"p_event":selected,"p_enabled":not active})
+                    st.session_state.pop('ccd_l_preflight_'+selected,None)
                     st.rerun()
+            ccd_k_monitor(event)
+            test_readiness_panel(event)
             def manage(action, title=None, start=None, end=None):
                 competition_rpc("ccd_admin_test_manage", {"p_event":selected,"p_action":action,"p_title":title,"p_start":start,"p_end":end})
                 st.rerun()
