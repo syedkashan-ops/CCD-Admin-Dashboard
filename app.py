@@ -7,10 +7,10 @@ import requests
 import streamlit as st
 import pydeck as pdk
 
-st.set_page_config(page_title="CCD | Admin V4.7.0", page_icon="📍", layout="wide", initial_sidebar_state="collapsed")
+st.set_page_config(page_title="CCD | Admin V4.8.0", page_icon="📍", layout="wide", initial_sidebar_state="collapsed")
 st.markdown('''<style>.block-container{padding-top:1rem;max-width:1450px}h1,h2,h3{color:#084a82}div[data-testid="stMetric"]{border:1px solid #dce6ef;border-radius:12px;padding:12px;background:#f8fbff}div[data-testid="stVerticalBlockBorderWrapper"]{border-radius:12px} .stButton>button[kind="primary"]{background:#00815d;border:0}@media(max-width:700px){.block-container{padding:0.7rem}.stDataFrame{font-size:12px}}</style>''', unsafe_allow_html=True)
 st.title("CUSTOMER CARE DAY")
-st.caption("WE CARE. YOU DRIVE. | Admin Dashboard V4.7.0 | Pakistan Standard Time (PKT)")
+st.caption("WE CARE. YOU DRIVE. | Admin Dashboard V4.8.0 | Pakistan Standard Time (PKT)")
 
 required = ["SUPABASE_URL", "SUPABASE_SERVICE_ROLE_KEY", "ADMIN_PASSWORD"]
 missing = [key for key in required if not st.secrets.get(key)]
@@ -1271,7 +1271,98 @@ def test_readiness_panel(event):
         st.caption('No per-answer network requests in V4.6.2. Run a controlled pilot before ramping up. Pending progress on offline phones cannot be counted by the server. Official competition remains disabled.')
 
 
-workspace=st.sidebar.radio('Workspace',['Attendance','Champions League (TEST)','Question & Hazard Bank (TEST)'])
+def load_test_page():
+    from ccd_load_probe import STAGES, MAX_WORKERS, MAX_RATE, MAX_SECONDS, P95_LIMIT_MS, Transport, run_probe
+    st.header('Controlled performance test — TEST ONLY')
+    st.warning('Run only outside Customer Care Day activity, after all attendance and game submissions have synchronized. The benchmark uses the same Supabase resources as your live attendance system and consumes data transfer. It does not create employee records or change the content bank.')
+    st.caption('Synthetic game allocations transfer actual questions and photos; synthetic submissions exercise representative database work, not the actual employee scoring endpoint. This is a staged test, not a simulation of 1,100 simultaneous phones.')
+    state_key='ccd_probe_results_v480'
+    results=st.session_state.setdefault(state_key,{})
+    try:
+        status=competition_rpc('ccd_admin_load_status_v480',{})
+        if not isinstance(status,dict) or not all(k in status for k in ('active_runs','expired_runs','enabled_test_events')):
+            raise ValueError('Unexpected benchmark status')
+    except Exception as exc:
+        st.error('Benchmark unavailable. Run Phase I V4.8.0 SQL first: '+str(exc))
+        return
+    if status['enabled_test_events']:
+        st.error('Disable current and scheduled TEST events before running the benchmark.')
+    if status['active_runs']:
+        st.warning('A benchmark is already active. Do not start another.')
+    if status['expired_runs']:
+        st.warning('An expired synthetic run remains. The next run removes it automatically; recovery is also available.')
+    with st.expander('Recover / stop a benchmark'):
+        st.caption('Only synthetic benchmark records are removed. Use this if the browser disconnected or an administrator needs to stop a run; in-flight calls may finish before cancellation.')
+        recover=st.checkbox('Confirm removal of synthetic benchmark records',key='ccd_load_recover_confirm')
+        if st.button('Stop and clean benchmark',disabled=not recover,key='ccd_load_recover'):
+            try:
+                response=competition_rpc('ccd_admin_load_cancel_v480',{})
+                st.session_state['ccd_load_recovery_notice']='Synthetic runs removed: '+str(response['cleaned_runs'])
+                st.rerun()
+            except Exception as exc: st.error('Recovery failed: '+str(exc))
+    if st.session_state.get('ccd_load_recovery_notice'):
+        st.success(st.session_state.pop('ccd_load_recovery_notice'))
+    stage=st.selectbox('Synthetic employees',STAGES,format_func=lambda n:f'{n:,} employees',key='ccd_probe_stage')
+    workers=st.selectbox('Maximum concurrent requests',[2,5,10,MAX_WORKERS],index=1,key='ccd_probe_workers')
+    rate=st.selectbox('Maximum new requests per second',[2,5,10,MAX_RATE],index=1,key='ccd_probe_rate')
+    previous=STAGES[STAGES.index(stage)-1] if stage!=STAGES[0] else None
+    permitted=previous is None or results.get(previous,{}).get('passed',False)
+    if not permitted: st.warning(f'Pass the {previous:,}-employee stage in this browser session first.')
+    min_seconds=4*stage/rate
+    st.write(f'Planned game requests: **{4*stage:,}** · Minimum duration at selected rate: **{min_seconds:.0f} seconds** (plus network and cleanup time).')
+    if min_seconds>MAX_SECONDS: st.warning('Increase the rate or select a smaller stage to fit within the 20-minute maximum.')
+    st.caption('Stops on throttling, repeated slow calls, or excessive errors; no automatic retries. A stage passes only with all requests successful, matching database counts, cleanup confirmed, and p95 latency at or below 5 seconds for each operation.')
+    offpeak=st.checkbox('I confirm there is no active attendance or game activity, pending scores are synced, and the test may use Supabase capacity.',key='ccd_probe_offpeak')
+    if st.button('Run selected stage',type='primary',disabled=not(offpeak and permitted and not status['active_runs'] and not status['enabled_test_events'] and min_seconds<=MAX_SECONDS)):
+        # A fresh lower-stage result invalidates previously passed higher-stage reports.
+        for old in list(results):
+            if old>=stage: results.pop(old)
+        bar=st.progress(0.0,text='Opening isolated benchmark…')
+        note=st.empty()
+        def progress(done,total,phase,errors):
+            bar.progress(done/total,text=f'{done:,} / {total:,} requests completed')
+            note.caption(f'{phase.title()} · {errors} failed requests')
+        transport=None
+        try:
+            transport=Transport(BASE,KEY)
+            report=run_probe(transport,stage,workers,rate,progress)
+            results[stage]=report
+            st.session_state[state_key]=results
+            bar.progress(report['attempted']/report['planned'],text=f"Completed {report['attempted']:,} of {report['planned']:,} requests")
+            note.empty()
+        except Exception as exc:
+            st.error('Could not run benchmark: '+str(exc)[:250])
+        finally:
+            if transport is not None: transport.close()
+    if results:
+        st.subheader('Stage results')
+        st.dataframe(pd.DataFrame([{'Employees':n,'Result':'PASS' if r['passed'] else 'STOP / REVIEW','Requests completed':r['attempted'],'Failures':r['failed'],'Duration (s)':r['duration_s']} for n,r in sorted(results.items())]),hide_index=True)
+    report=results.get(stage)
+    if report:
+        if report['passed']: st.success('Stage passed. You may proceed to the next stage when the system is quiet.')
+        else: st.error('Stage not passed: '+str(report['stop_reason']))
+        if report.get('cleanup_warning'): st.warning(report['cleanup_warning'])
+        c1,c2=st.columns(2)
+        c1.metric('Successful requests',f"{report['successful']:,}")
+        c2.metric('Failed requests',f"{report['failed']:,}")
+        c1,c2=st.columns(2)
+        c1.metric('Decoded HTTP response traffic',f"{report['decoded_mb']:.2f} MB")
+        c2.metric('Duration',f"{report['duration_s']:.1f} s")
+        st.write(f"Skipped calls: {report['skipped']:,} · Synthetic cleanup: {'confirmed' if report['cleaned'] else 'not confirmed'}")
+        if report.get('database_counts'): st.write('Database reconciliation:',report['database_counts'])
+        if report['operations']:
+            st.dataframe(pd.DataFrame(report['operations']).rename(columns={'p50_ms':'Median (ms)','p95_ms':'p95 (ms)','max_ms':'Max (ms)','server_p95_ms':'Server p95 (ms)','decoded_mb':'Response MB'}),hide_index=True)
+        if report['error_counts']: st.write('Error counts:',report['error_counts'])
+        st.caption('Response traffic is decoded response body size; it is not billed transfer or total network bandwidth. All reports are session-local; download before leaving. No photo data or employee identifiers are included.')
+        st.download_button('Download performance report (JSON)',json.dumps(report,indent=2),file_name=f'CCD_Load_Test_{stage}_Employees.json',mime='application/json')
+    st.info('Official competition remains disabled. Passing this benchmark does not certify full employee concurrency or verify offline device-reported timing.')
+
+
+workspace=st.sidebar.radio('Workspace',['Attendance','Champions League (TEST)','Question & Hazard Bank (TEST)','Load Test (TEST)'])
+if workspace=='Load Test (TEST)':
+    load_test_page()
+    st.stop()
+
 if workspace=='Question & Hazard Bank (TEST)':
     try: bank_page()
     except Exception as exc: st.error('Content operation failed: '+str(exc))
