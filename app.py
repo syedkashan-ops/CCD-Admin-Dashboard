@@ -7,10 +7,10 @@ import requests
 import streamlit as st
 import pydeck as pdk
 
-st.set_page_config(page_title="CCD | Admin V4.6.0", page_icon="📍", layout="wide", initial_sidebar_state="collapsed")
+st.set_page_config(page_title="CCD | Admin V4.7.0", page_icon="📍", layout="wide", initial_sidebar_state="collapsed")
 st.markdown('''<style>.block-container{padding-top:1rem;max-width:1450px}h1,h2,h3{color:#084a82}div[data-testid="stMetric"]{border:1px solid #dce6ef;border-radius:12px;padding:12px;background:#f8fbff}div[data-testid="stVerticalBlockBorderWrapper"]{border-radius:12px} .stButton>button[kind="primary"]{background:#00815d;border:0}@media(max-width:700px){.block-container{padding:0.7rem}.stDataFrame{font-size:12px}}</style>''', unsafe_allow_html=True)
 st.title("CUSTOMER CARE DAY")
-st.caption("WE CARE. YOU DRIVE. | Admin Dashboard V4.6.0 | Pakistan Standard Time (PKT)")
+st.caption("WE CARE. YOU DRIVE. | Admin Dashboard V4.7.0 | Pakistan Standard Time (PKT)")
 
 required = ["SUPABASE_URL", "SUPABASE_SERVICE_ROLE_KEY", "ADMIN_PASSWORD"]
 missing = [key for key in required if not st.secrets.get(key)]
@@ -1158,21 +1158,38 @@ def test_readiness_findings(report):
     if report['hse_same_event_repeat_players']: blocks.append('At least one player received the same photo identity twice within this event.')
     return blocks,cautions
 
+def integrity_findings(audit):
+    labels={
+        'score_or_time_out_of_range':'Score or active time outside permitted range',
+        'breakdown_mismatch':'Score inconsistent with assessment and speed bonus',
+        'active_timing_conflicts':'Reported active time inconsistent with server timestamps or initial timer floor',
+        'missing_matching_checkins':'Attempt without a matching synchronized check-in for its session',
+        'allocation_count_mismatch':'Attempt with missing or inconsistent item allocation',
+        'duplicate_employee_games':'Duplicate employee/game allocation groups',
+    }
+    return [f"{audit[k]} — {label}" for k,label in labels.items() if audit.get(k,0)>0]
+
+def estimate_test_traffic(traffic, employees):
+    n=int(employees)
+    return {'allocations':2*n,'submissions':2*n,
+            'expected_photo_mb':2*n*int(traffic.get('avg_photo_bytes',0))/1_000_000,
+            'max_photo_mb':n*int(traffic.get('max_two_photo_bytes',0))/1_000_000}
+
 def test_readiness_panel(event):
     selected=event['id']
     with st.expander('Pre-launch readiness & participation monitor',expanded=True):
-        st.caption('Read-only event audit. It does not generate attempts, modify scores or enable official play.')
-        cache_key='ccd_readiness_v460_'+selected
+        st.caption('Read-only event audit. Fresh content checks also run on the server before enabling test allocation. Official play remains disabled.')
+        cache_key='ccd_readiness_v470_'+selected
         if st.button('Run / refresh readiness check',type='primary',key='ccd_run_readiness_'+selected):
             try:
                 with st.spinner('Checking approved content, allocation history and participation…'):
-                    result=competition_rpc('ccd_admin_test_readiness',{'p_event':selected})
+                    result=competition_rpc('ccd_admin_test_integrity_v470',{'p_event':selected})
                 if not isinstance(result,dict) or result.get('event_id')!=selected:
                     raise ValueError('Unexpected readiness response')
                 st.session_state[cache_key]=result
             except Exception as exc:
                 st.session_state.pop(cache_key,None)
-                st.error('Readiness check failed. Verify that Phase F SQL is installed: '+str(exc))
+                st.error('Readiness check failed. Verify that Phase H V4.7.0 SQL is installed: '+str(exc))
         r=st.session_state.get(cache_key)
         if not r:
             st.info('Run the check before enabling a test event, and again after employees finish.')
@@ -1224,7 +1241,34 @@ def test_readiness_panel(event):
                 else: st.caption('No allocations yet; actual repeat audit is not exercised.')
                 if code=='hse':
                     st.write(f"Players with the same photo identity twice in this event: **{r['hse_same_event_repeat_players']}**")
-        st.caption('For active-time games, pending counts do not imply remaining time; offline attempts are not polled. Readiness checks are advisory. An administrator still needs to complete end-to-end and load testing. Official competition remains disabled.')
+        st.subheader('Score & allocation integrity')
+        audit=r.get('integrity',{})
+        issues=integrity_findings(audit)
+        if issues:
+            st.error('Recorded integrity issues — investigate before full rollout.')
+            for issue in issues: st.write('• '+issue)
+        elif audit.get('submitted',0):
+            st.success('No recorded issues in the score, allocation and attendance checks below.')
+        else:
+            st.info('No submitted scores to validate yet.')
+        c1,c2=st.columns(2)
+        c1.metric('Submitted game scores',audit.get('submitted',0))
+        c2.metric('Provisional timing scores',audit.get('provisional_timing',0))
+        if audit.get('breakdown_missing',0):
+            st.warning(f"{audit['breakdown_missing']} score records have no stored assessment/bonus breakdown (may be legacy).")
+        if audit.get('provisional_timing',0):
+            st.warning('Offline device-reported timing is not independently verifiable. Scores and timings remain TEST ONLY.')
+        st.subheader('Rollout traffic estimate')
+        target=st.number_input('Expected participating employees',min_value=1,max_value=10000,value=1100,step=100,key='ccd_rollout_target_'+selected)
+        traffic=estimate_test_traffic(r.get('traffic',{}),target)
+        c1,c2=st.columns(2)
+        c1.metric('Initial allocation calls',f"{traffic['allocations']:,}")
+        c2.metric('Final submission calls',f"{traffic['submissions']:,}")
+        c1,c2=st.columns(2)
+        c1.metric('Average HSE photo traffic',f"{traffic['expected_photo_mb']:.1f} MB")
+        c2.metric('Largest-pair traffic bound',f"{traffic['max_photo_mb']:.1f} MB")
+        st.caption('Estimate assumes every employee plays both games and downloads each allocated game once. Photo traffic counts base64 image text only; excludes other JSON, attendance, rankings, retries and protocol overhead. This is not a measured server capacity test.')
+        st.caption('No per-answer network requests in V4.6.2. Run a controlled pilot before ramping up. Pending progress on offline phones cannot be counted by the server. Official competition remains disabled.')
 
 
 workspace=st.sidebar.radio('Workspace',['Attendance','Champions League (TEST)','Question & Hazard Bank (TEST)'])
@@ -1235,7 +1279,7 @@ if workspace=='Question & Hazard Bank (TEST)':
 
 if workspace == "Champions League (TEST)":
     st.header("CCD Champions League — TEST ONLY")
-    st.warning("Official competition remains disabled. All scores shown here are test scores.")
+    st.warning("Official competition remains disabled. All scores shown here are test scores. Android V4.6.2 or later is required for test gameplay.")
     try:
         events = competition_rpc("ccd_admin_test_events", {})
         with st.form("new_test_event"):
@@ -1267,7 +1311,7 @@ if workspace == "Champions League (TEST)":
             st.write("Status:", status(event), "| Allocation enabled:", event['allocation_test_enabled'])
             st.caption(f"{pkt(event['starts_at']):%d %b %Y %H:%M} – {pkt(event['ends_at']):%d %b %Y %H:%M} PKT")
             test_readiness_panel(event)
-            confirm = st.checkbox("Confirm allocation change", key="toggle_"+selected)
+            confirm = st.checkbox("Confirm TEST allocation change (all players use V4.6.2 or later)", key="toggle_"+selected)
             if st.button("Disable test allocation" if event['allocation_test_enabled'] else "Enable test allocation", disabled=not confirm or bool(event.get('archived_at'))):
                 competition_rpc("ccd_admin_test_toggle", {"p_event":selected,"p_enabled":not event['allocation_test_enabled']})
                 st.rerun()
