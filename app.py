@@ -7,10 +7,10 @@ import requests
 import streamlit as st
 import pydeck as pdk
 
-st.set_page_config(page_title="CCD | Admin V4.9.0", page_icon="📍", layout="wide", initial_sidebar_state="collapsed")
+st.set_page_config(page_title="CCD | Admin V4.10.0", page_icon="📍", layout="wide", initial_sidebar_state="collapsed")
 st.markdown('''<style>.block-container{padding-top:1rem;max-width:1450px}h1,h2,h3{color:#084a82}div[data-testid="stMetric"]{border:1px solid #dce6ef;border-radius:12px;padding:12px;background:#f8fbff}div[data-testid="stVerticalBlockBorderWrapper"]{border-radius:12px} .stButton>button[kind="primary"]{background:#00815d;border:0}@media(max-width:700px){.block-container{padding:0.7rem}.stDataFrame{font-size:12px}}</style>''', unsafe_allow_html=True)
 st.title("CUSTOMER CARE DAY")
-st.caption("WE CARE. YOU DRIVE. | Admin Dashboard V4.9.0 | Pakistan Standard Time (PKT)")
+st.caption("WE CARE. YOU DRIVE. | Admin Dashboard V4.10.0 | Pakistan Standard Time (PKT)")
 
 required = ["SUPABASE_URL", "SUPABASE_SERVICE_ROLE_KEY", "ADMIN_PASSWORD"]
 missing = [key for key in required if not st.secrets.get(key)]
@@ -38,6 +38,8 @@ with st.sidebar:
     st.success("Administrator signed in")
     if st.button("Sign out", use_container_width=True):
         st.session_state.admin_ok = False
+        for k in list(st.session_state):
+            if k.startswith(("ccd_k_snapshot_","ccd_k_export_")): st.session_state.pop(k,None)
         st.rerun()
     if st.button("Refresh from Supabase", use_container_width=True):
         st.cache_data.clear()
@@ -1400,6 +1402,313 @@ def rollout_panel(event):
     return True
 
 
+# Phase K: read-only competition snapshots, employee mapping and final report export.
+def ccd_pk_time(value):
+    if not value:
+        return ''
+    return datetime.fromisoformat(str(value).replace('Z','+00:00')).astimezone(ZoneInfo('Asia/Karachi')).strftime('%d %b %Y, %H:%M:%S PKT')
+
+def ccd_k_mapping(upload):
+    if upload is None:
+        raise ValueError('Select a CSV or XLSX mapping file.')
+    if getattr(upload,'size',0)>5_000_000:
+        raise ValueError('Mapping file must be at most 5 MB.')
+    data=upload.getvalue()
+    if upload.name.lower().endswith('.csv'):
+        raw=pd.read_csv(BytesIO(data),dtype=str,keep_default_na=False,encoding='utf-8-sig',nrows=5001)
+    elif upload.name.lower().endswith('.xlsx'):
+        raw=pd.read_excel(BytesIO(data),dtype=str,keep_default_na=False,engine='openpyxl',nrows=5001)
+    else:
+        raise ValueError('Use CSV or XLSX.')
+    raw.columns=[re.sub(r'[ _-]+','_',str(c).strip().lower()) for c in raw.columns]
+    required=['employee_code','division','area']
+    if not raw.columns.is_unique or not set(required)<=set(raw.columns):
+        raise ValueError('Required columns: Employee Code, Division, Area.')
+    raw=raw[required].fillna('').apply(lambda c:c.astype(str).str.strip())
+    raw=raw.loc[(raw!='').any(axis=1)]
+    if not 1<=len(raw)<=5000:
+        raise ValueError('Provide 1–5,000 nonempty employee rows.')
+    if not raw.employee_code.str.fullmatch(r'[0-9]{1,50}').all():
+        raise ValueError('Employee codes must be numeric text (1–50 digits).')
+    if raw.employee_code.duplicated().any():
+        raise ValueError('Duplicate employee codes: '+', '.join(raw.loc[raw.employee_code.duplicated(keep=False),'employee_code'].unique()[:10]))
+    for col in ['division','area']:
+        if not raw[col].str.len().between(1,100).all():
+            raise ValueError('Division and Area are required, limited to 100 characters.')
+    return raw.to_dict('records')
+
+def ccd_k_frame(snap):
+    columns=['employee_code','employee_name','checked_in','checkin_at','cs_allocated','hse_allocated',
+             'cs_opened','hse_opened','cs','hse','cs_ms','hse_ms','combined','combined_rank','cs_rank',
+             'hse_rank','cs_submitted_at','hse_submitted_at','cs_timing','hse_timing','division','area','mapped']
+    df=pd.DataFrame(snap['rows'],columns=columns)
+    for c in ('checked_in','cs_allocated','hse_allocated','cs_opened','hse_opened','mapped'):
+        df[c]=df[c].fillna(False).astype(bool)
+    for c in ('cs','hse','cs_ms','hse_ms','combined','combined_rank','cs_rank','hse_rank'):
+        df[c]=pd.to_numeric(df[c],errors='raise').astype('Int64')
+    for c in ('employee_code','employee_name','division','area','cs_timing','hse_timing'):
+        df[c]=df[c].fillna('').astype(str)
+    df.loc[~df.mapped,['division','area']]='Unmapped'
+    for c in ('checkin_at','cs_submitted_at','hse_submitted_at'):
+        df[c]=df[c].map(ccd_pk_time)
+    for game in ('cs','hse'):
+        df[game+'_status']='Not allocated'
+        df.loc[df[game+'_allocated'],game+'_status']='Allocated, not opened'
+        df.loc[df[game+'_opened'],game+'_status']='Opened, no submission'
+        df.loc[df[game].notna(),game+'_status']='Submitted'
+        df[game+'_seconds']=df[game+'_ms'].astype('Float64')/1000
+    done=df.cs.notna().astype(int)+df.hse.notna().astype(int)
+    df['completion']=done.map({0:'No submitted games',1:'One game submitted',2:'Both games submitted'})
+    df['allocated_games']=df.cs_allocated.astype(int)+df.hse_allocated.astype(int)
+    df['submitted_games']=done
+    df['unsubmitted_games']=df.allocated_games-done
+    # Group rank is an ordering of the existing overall ranked records, not a
+    # new formula. Distinguish equally named areas in different divisions.
+    for key,rank in [('combined','combined_rank'),('cs','cs_rank'),('hse','hse_rank')]:
+        for level,group in [('division',['division']),('area',['division','area'])]:
+            col=key+'_'+level+'_rank'
+            df[col]=pd.Series(pd.NA,index=df.index,dtype='Int64')
+            ranked=df.loc[df.mapped & df[rank].notna()].sort_values(rank)
+            group_rank=ranked.groupby(group,sort=False,dropna=False).cumcount()+1
+            df.loc[group_rank.index,col]=group_rank.astype('Int64')
+    return df
+
+def ccd_k_counts(df):
+    return {
+        'Checked-in employees':int(df.checked_in.sum()),
+        'Employees with allocation':int(df.allocated_games.gt(0).sum()),
+        'Both games submitted':int(df.submitted_games.eq(2).sum()),
+        'One game submitted':int(df.submitted_games.eq(1).sum()),
+        'Allocated games without submission':int(df.unsubmitted_games.sum()),
+        'Checked in, no game allocated':int((df.checked_in & df.allocated_games.eq(0)).sum()),
+        'CS submissions':int(df.cs.notna().sum()),
+        'HSE submissions':int(df.hse.notna().sum()),
+        'Allocated employees without matching recorded check-in':int((~df.checked_in & df.allocated_games.gt(0)).sum()),
+        'Unmapped observed employees':int((~df.mapped).sum()),
+    }
+
+def ccd_k_group_summary(df,level):
+    cols=['Division']+(['Area'] if level=='area' else [])+['Observed employees','Checked in','Allocated employees','CS submitted','HSE submitted','Both submitted','Allocated games without submission','Both / checked in (%)']
+    groups=['division','area'] if level=='area' else ['division']
+    values=[]
+    for key,g in df.loc[df.mapped].groupby(groups,sort=True):
+        key=key if isinstance(key,tuple) else (key,)
+        v=ccd_k_counts(g)
+        rate=round(100*int((g.checked_in & g.submitted_games.eq(2)).sum())/v['Checked-in employees'],1) if v['Checked-in employees'] else None
+        values.append([*key,len(g),v['Checked-in employees'],v['Employees with allocation'],v['CS submissions'],v['HSE submissions'],v['Both games submitted'],v['Allocated games without submission'],rate])
+    return pd.DataFrame(values,columns=cols)
+
+def ccd_k_rank_table(df,game,scope='overall'):
+    base={'combined':'combined_rank','cs':'cs_rank','hse':'hse_rank'}[game]
+    rank=base if scope=='overall' else game+'_'+scope+'_rank'
+    subset=df.loc[df[rank].notna()].sort_values(rank if scope=='overall' else ['division']+(['area'] if scope=='area' else [])+[rank])
+    cols=['employee_code','employee_name','division','area','completion','checked_in']
+    if game=='combined':
+        cols+=['cs','hse','combined','cs_seconds','hse_seconds']
+    else:
+        cols+=[game,game+'_seconds']
+    if rank!=base:
+        cols=[rank,base]+cols
+    else:
+        cols=[rank]+cols
+    labels={'employee_code':'Employee code','employee_name':'Employee name','division':'Division','area':'Area','completion':'Completion','checked_in':'Check-in recorded',
+            'cs':'CS score / 1000','hse':'HSE score / 1000','combined':'Combined / 2000','cs_seconds':'CS active seconds','hse_seconds':'HSE active seconds',
+            base:'Overall rank',rank:'Rank' if scope=='overall' else scope.title()+' rank'}
+    return subset[cols].rename(columns=labels).reset_index(drop=True)
+
+def ccd_k_status_table(df):
+    cols=['employee_code','employee_name','division','area','checked_in','checkin_at','cs_status','hse_status','completion','cs','hse','combined','cs_seconds','hse_seconds','cs_submitted_at','hse_submitted_at','cs_timing','hse_timing','combined_rank','cs_rank','hse_rank']
+    labels=['Employee code','Employee name','Division','Area','Check-in recorded','Check-in time (PKT)','Customer Service status','HSE status','Completion','CS score / 1000','HSE score / 1000','Combined / 2000','CS active seconds','HSE active seconds','CS submitted (PKT)','HSE submitted (PKT)','CS timing record','HSE timing record','Combined rank','CS rank','HSE rank']
+    result=df[cols].copy();result.columns=labels
+    return result
+
+def ccd_k_workbook(snap,df):
+    from openpyxl.styles import Font,PatternFill,Alignment
+    from openpyxl.utils import get_column_letter
+    meta=[('Event',snap['title']),('Event ID',snap['event_id']),('Mode','OFFICIAL' if snap['official'] else 'TEST'),
+          ('Results','FINALIZED SNAPSHOT' if snap.get('finalized_at') else 'LIVE SNAPSHOT'),
+          ('Event start (PKT)',ccd_pk_time(snap['starts_at'])),('Event end (PKT)',ccd_pk_time(snap['ends_at'])),
+          ('Snapshot (PKT)',ccd_pk_time(snap['observed_at'])),('Finalized (PKT)',ccd_pk_time(snap.get('finalized_at'))),
+          ('Mapping employee rows',snap.get('mapping_count',0)),
+          ('Timing','Provisional device-reported timing; speed bonus and timing tie-breaks are not independently verified.'),
+          ('Combined rank','Current server rule includes submitted partial results. Review completion and eligibility before awards.'),
+          ('Participation','Synchronized check-ins and allocated/submitted games only; offline unsynchronized progress is unknown.'),
+          ('Group ranks','Event-specific employee mapping only. Unmapped players excluded from group ranks; overall rank unchanged.')]
+    meta+=list(ccd_k_counts(df).items())
+    sheets={'Overview':pd.DataFrame(meta,columns=['Metric','Value']),'Employee status':ccd_k_status_table(df),
+            'Division summary':ccd_k_group_summary(df,'division'),'Area summary':ccd_k_group_summary(df,'area')}
+    top=[]
+    for game,label in [('combined','Combined'),('cs','Customer Service'),('hse','HSE')]:
+        table=ccd_k_rank_table(df,game)
+        sheets[label]=table
+        leaders=table.head(3).copy()
+        leaders.insert(0,'Game',label)
+        top.append(leaders)
+        for level in ('division','area'):
+            sheets[f'{level.title()} {label}']=ccd_k_rank_table(df,game,level)
+    sheets['Top performers']=pd.concat(top,ignore_index=True)
+    out=BytesIO()
+    with pd.ExcelWriter(out,engine='openpyxl') as writer:
+        for name,frame in sheets.items():
+            if name!='Overview':
+                frame=frame.copy()
+                frame['Event mode']='OFFICIAL' if snap['official'] else 'TEST'
+                frame['Timing / rankings']='Provisional device-reported timing'
+            frame.to_excel(writer,sheet_name=name,index=False)
+            ws=writer.sheets[name]
+            ws.freeze_panes='A2'
+            ws.auto_filter.ref=ws.dimensions
+            for cell in ws[1]:
+                cell.fill=PatternFill('solid',fgColor='075D43')
+                cell.font=Font(bold=True,color='FFFFFF')
+                cell.alignment=Alignment(wrap_text=True,vertical='center')
+            ws.row_dimensions[1].height=30
+            for col in ws.columns:
+                width=12
+                for cell in col:
+                    # Force all strings to literal cells, including a malicious
+                    # employee name or mapping label beginning with '='.
+                    if isinstance(cell.value,str):
+                        cell.data_type='s'
+                    width=max(width,min(58,len(str(cell.value or ''))+2))
+                    if cell.row>1:
+                        cell.alignment=Alignment(vertical='top',wrap_text=True)
+                        if cell.row%2==0:
+                            cell.fill=PatternFill('solid',fgColor='F1F7F5')
+                ws.column_dimensions[get_column_letter(col[0].column)].width=width
+    return out.getvalue()
+
+def ccd_k_monitor(event):
+    eid=event['id']
+    if 'finalized_at_v4100' not in event:
+        st.error('Install the Phase K V4.10.0 SQL migration first.')
+        return
+    key='ccd_k_snapshot_'+eid
+    xkey='ccd_k_export_'+eid
+    ended=datetime.fromisoformat(event['ends_at'].replace('Z','+00:00'))<=datetime.now(timezone.utc)
+    locked=bool(event.get('finalized_at_v4100'))
+    with st.expander('Competition monitoring & results',expanded=True):
+        st.caption('One manual refresh retrieves employee status and stored scores for this event only. No photographs or answer payloads are downloaded.')
+        if locked:
+            st.success('Finalized on '+ccd_pk_time(event['finalized_at_v4100'])+'. The results snapshot is locked.')
+        if st.button('Load / refresh competition report',type='primary',key='ccd_k_refresh_'+eid):
+            try:
+                with st.spinner('Loading competition snapshot…'):
+                    snap=competition_rpc('ccd_admin_dashboard_v4100',{'p_event':eid})
+                if not isinstance(snap,dict) or snap.get('event_id')!=eid or not isinstance(snap.get('rows'),list):
+                    raise ValueError('Unexpected competition report response.')
+                st.session_state[key]=snap
+                st.session_state.pop(xkey,None)
+            except Exception as exc:
+                st.error('Refresh failed: '+str(exc))
+        snap=st.session_state.get(key)
+        if snap and (bool(snap.get('finalized_at'))!=locked):
+            st.session_state.pop(key,None);st.session_state.pop(xkey,None);snap=None
+        if not snap:
+            st.info('Load the report to view employee completion, rankings and exports.')
+        else:
+            df=ccd_k_frame(snap)
+            counts=ccd_k_counts(df)
+            st.caption(('Frozen report' if locked else 'Snapshot')+': '+ccd_pk_time(snap['observed_at'])+' | '+('OFFICIAL' if snap['official'] else 'TEST')+' — timing provisional.')
+            for pair in [('Checked-in employees','Employees with allocation'),('Both games submitted','One game submitted'),('CS submissions','HSE submissions'),('Allocated games without submission','Checked in, no game allocated')]:
+                for col,label in zip(st.columns(2),pair):
+                    col.metric(label,counts[label])
+            if counts['Allocated employees without matching recorded check-in']:
+                st.warning(f"{counts['Allocated employees without matching recorded check-in']} allocated employees lack a matching recorded check-in by employee code in this event. Review integrity before awards.")
+            total=counts['Checked-in employees']
+            if total:
+                completed=int((df.checked_in & df.submitted_games.eq(2)).sum())
+                st.progress(completed/total,text=f'Both games submitted: {completed}/{total} synchronized checked-in employees')
+            st.caption('A game with a zero score is a submitted game. A missing submission could reflect offline play; the server cannot determine the phone\'s unsynchronized state.')
+            tabs=st.tabs(['Employees','Rankings & top performers','Area / Division'])
+            with tabs[0]:
+                search=st.text_input('Search employee name or code',key='ccd_k_search_'+eid).strip().casefold()
+                completion=st.selectbox('Completion filter',['All','Both games submitted','One game submitted','No submitted games'],key='ccd_k_completion_'+eid)
+                view=df
+                if search:
+                    view=view.loc[view.employee_code.str.casefold().str.contains(search,regex=False)|view.employee_name.str.casefold().str.contains(search,regex=False)]
+                if completion!='All':
+                    view=view.loc[view.completion==completion]
+                st.caption(f'{len(view):,} matching employee records')
+                st.dataframe(ccd_k_status_table(view),hide_index=True,use_container_width=True)
+            with tabs[1]:
+                game=st.selectbox('Game',['combined','cs','hse'],format_func=lambda g:{'combined':'Combined','cs':'Customer Service','hse':'HSE Hazard Hunt'}[g],key='ccd_k_game_'+eid)
+                ranked=ccd_k_rank_table(df,game)
+                if ranked.empty:
+                    st.info('No submitted scores for this game.')
+                else:
+                    st.markdown('**Top three ranked employees**')
+                    st.dataframe(ranked.head(3),hide_index=True,use_container_width=True)
+                    st.caption('These are ranked results, not confirmed award winners. Existing combined ranking includes partial submissions; review completion and timing before awards.')
+                    limit=st.selectbox('Show rankings',[10,25,50,100,'All'],key='ccd_k_limit_'+eid)
+                    st.dataframe(ranked if limit=='All' else ranked.head(limit),hide_index=True,use_container_width=True)
+            with tabs[2]:
+                st.write(f"Mapping coverage: {int(df.mapped.sum()):,}/{len(df):,} observed employees; {snap.get('mapping_count',0):,} total uploaded assignments.")
+                st.caption('Unmapped employees remain in overall rankings but are excluded from division/area rankings. Areas are grouped within their division.')
+                if not df.mapped.any():
+                    st.info('Upload an employee assignment master below to enable regional rankings.')
+                else:
+                    scope=st.radio('Group by',['division','area'],format_func=str.title,horizontal=True,key='ccd_k_scope_'+eid)
+                    st.dataframe(ccd_k_group_summary(df,scope),hide_index=True,use_container_width=True)
+                    mapped=df.loc[df.mapped]
+                    divisions=sorted(mapped.division.unique().tolist())
+                    division=st.selectbox('Division',divisions,key='ccd_k_division_'+eid)
+                    group=mapped.loc[mapped.division==division]
+                    if scope=='area':
+                        area=st.selectbox('Area',sorted(group.area.unique().tolist()),key='ccd_k_area_'+eid)
+                        group=group.loc[group.area==area]
+                    regional_game=st.selectbox('Regional game',['combined','cs','hse'],format_func=lambda g:{'combined':'Combined','cs':'Customer Service','hse':'HSE'}[g],key='ccd_k_regional_game_'+eid)
+                    st.dataframe(ccd_k_rank_table(group,regional_game,scope),hide_index=True,use_container_width=True)
+            if st.button('Prepare full Excel report',key='ccd_k_make_excel_'+eid):
+                try:
+                    st.session_state[xkey]=ccd_k_workbook(snap,df)
+                except Exception as exc: st.error('Excel export failed: '+str(exc))
+            if xkey in st.session_state:
+                st.download_button('Download competition Excel',st.session_state[xkey],
+                    file_name=f"CCD_{'OFFICIAL_PROVISIONAL' if snap['official'] else 'TEST'}_{'FINAL' if locked else 'SNAPSHOT'}_{eid[:8]}.xlsx",
+                    mime='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',key='ccd_k_download_'+eid)
+    if not locked and not event.get('archived_at'):
+        with st.expander('Employee Area / Division mapping'):
+            st.caption('Optional: one row per employee code, with actual Division and Area. Upload before allocation is enabled or after the event ends. Format employee codes as text to retain leading zeros.')
+            st.download_button('Download CSV mapping template','Employee Code,Division,Area\n',
+                file_name='CCD_Employee_Area_Division_Template.csv',mime='text/csv',key='ccd_k_template_'+eid)
+            if event['allocation_test_enabled'] and not ended:
+                st.info('Mapping changes are disabled during an open event.')
+            else:
+                upload=st.file_uploader('Upload employee mapping CSV or XLSX',type=['csv','xlsx'],key='ccd_k_mapping_'+eid)
+                if upload is not None:
+                    try:
+                        records=ccd_k_mapping(upload)
+                        st.write(f'{len(records):,} validated assignments')
+                        st.dataframe(pd.DataFrame(records).head(20),hide_index=True)
+                        import hashlib
+                        fingerprint=hashlib.sha256(upload.getvalue()).hexdigest()[:16]
+                        confirm=st.checkbox('Replace all existing mapping rows for this event with this file.',key='ccd_k_map_confirm_'+eid+'_'+fingerprint)
+                        if st.button('Apply employee mapping',disabled=not confirm,key='ccd_k_map_apply_'+eid):
+                            n=competition_rpc('ccd_admin_groups_v4100',{'p_event':eid,'p_rows':records})
+                            st.session_state.pop(key,None);st.session_state.pop(xkey,None)
+                            st.success(f'Saved {n:,} assignments. Refresh the competition report.')
+                    except Exception as exc:
+                        st.error('Mapping not applied: '+str(exc))
+        with st.expander('Finalize & lock results'):
+            if not ended:
+                st.info('Finalization becomes available after the scheduled event end. Use Pause new game starts in rollout controls if needed during play.')
+            else:
+                st.warning('Finalization is permanent. The event deadline has passed; unsynchronized scores cannot be accepted under the existing event rules. All recorded attempts and scores are retained. Speed/timing remains provisional even in a finalized report.')
+                if not snap or datetime.fromisoformat(snap['observed_at'].replace('Z','+00:00'))<datetime.fromisoformat(event['ends_at'].replace('Z','+00:00')) or (datetime.now(timezone.utc)-datetime.fromisoformat(snap['observed_at'].replace('Z','+00:00'))).total_seconds()>300:
+                    st.info('Refresh the competition report after the deadline and within five minutes of finalization.')
+                else:
+                    st.write(f"{counts['Allocated games without submission']} allocated games without a recorded score in the displayed snapshot.")
+                    reviewed=st.checkbox('I reviewed participation, the score integrity check and unresolved submissions; I accept locking the recorded results.',key='ccd_k_close_review_'+eid+'_'+snap['observed_at'])
+                    typed=st.text_input('Type FINALIZE RESULTS to confirm',key='ccd_k_close_typed_'+eid+'_'+snap['observed_at'])
+                    if st.button('Finalize event and lock report',disabled=not reviewed or typed!='FINALIZE RESULTS',key='ccd_k_close_'+eid):
+                        try:
+                            result=competition_rpc('ccd_admin_finalize_v4100',{'p_event':eid,'p_confirmation':'FINALIZE AFTER DEADLINE AND ACCEPT UNSUBMITTED'})
+                            st.session_state[key]=result;st.session_state.pop(xkey,None)
+                            st.rerun()
+                        except Exception as exc: st.error('Finalization failed (if game writes are still in flight, retry): '+str(exc))
+
+
 workspace=st.sidebar.radio('Workspace',['Attendance','Champions League','Question & Hazard Bank (TEST)','Load Test (TEST)'])
 if workspace=='Load Test (TEST)':
     load_test_page()
@@ -1431,6 +1740,7 @@ if workspace == "Champions League":
         def status(ev):
             now = datetime.now(tz)
             if ev.get("archived_at"): return "Archived"
+            if ev.get("finalized_at_v4100"): return "Finalized"
             if pkt(ev["ends_at"]) <= now: return "Expired"
             if not ev["allocation_test_enabled"]: return "Disabled"
             if pkt(ev["starts_at"]) > now: return "Scheduled"
@@ -1443,14 +1753,16 @@ if workspace == "Champions League":
             event = by_id[selected]
             st.write("Status:", status(event), "| Allocation enabled:", event['allocation_test_enabled'])
             st.caption(f"{pkt(event['starts_at']):%d %b %Y %H:%M} – {pkt(event['ends_at']):%d %b %Y %H:%M} PKT")
+            ccd_k_monitor(event)
             test_readiness_panel(event)
-            controls_ready=rollout_panel(event)
+            controls_ready=rollout_panel(event) if not event.get("finalized_at_v4100") else False
             official=event.get('official_v490',False)
             active=event['allocation_test_enabled']
-            confirm=st.checkbox("Confirm all pending submissions are synchronized before disabling" if active else ("Confirm official launch: all players have V4.9.0+, bank reviewed and provisional timing accepted" if official else "Confirm TEST allocation change (V4.6.2 or later)"), key="toggle_"+selected)
-            if st.button("Disable allocation" if active else ("Enable official allocation" if official else "Enable TEST allocation"), disabled=not controls_ready or not confirm or bool(event.get('archived_at'))):
-                competition_rpc("ccd_admin_test_toggle", {"p_event":selected,"p_enabled":not active})
-                st.rerun()
+            if not event.get("finalized_at_v4100"):
+                confirm=st.checkbox("Confirm all pending submissions are synchronized before disabling" if active else ("Confirm official launch: all players have V4.9.0+, bank reviewed and provisional timing accepted" if official else "Confirm TEST allocation change (V4.6.2 or later)"), key="toggle_"+selected)
+                if st.button("Disable allocation" if active else ("Enable official allocation" if official else "Enable TEST allocation"), disabled=not controls_ready or not confirm or bool(event.get('archived_at'))):
+                    competition_rpc("ccd_admin_test_toggle", {"p_event":selected,"p_enabled":not active})
+                    st.rerun()
             def manage(action, title=None, start=None, end=None):
                 competition_rpc("ccd_admin_test_manage", {"p_event":selected,"p_action":action,"p_title":title,"p_start":start,"p_end":end})
                 st.rerun()
@@ -1459,6 +1771,9 @@ if workspace == "Champions League":
                     st.info("Disable allocation before making changes.")
                 elif event.get('archived_at'):
                     if st.button("Restore archived event (disabled)"): manage("restore")
+                elif event.get("finalized_at_v4100"):
+                    st.info("Finalized event is locked. Archive or restore only.")
+                    if st.button("Archive finalized event (preserve locked report)"): manage("archive")
                 else:
                     st.caption("Editing and permanent deletion are restricted to events without attempts. Archive events with participation history.")
                     with st.form("edit_"+selected):
@@ -1470,32 +1785,6 @@ if workspace == "Champions League":
                     if st.button("Archive event (preserve history)"): manage("archive")
                     typed = st.text_input("Type DELETE to permanently remove this empty event", key="delete_"+selected)
                     if st.button("Permanently delete event", disabled=typed!="DELETE"): manage("delete")
-            report_key='ccd_event_results_v490_'+selected
-            if st.button("Load / refresh rankings",key="ccd_rank_refresh_"+selected):
-                st.session_state[report_key]={"rows":competition_rpc("ccd_admin_test_report", {"p_event":event['id']}),"at":datetime.now(ZoneInfo('Asia/Karachi')).strftime('%d %b %Y, %H:%M:%S PKT')}
-            snapshot=st.session_state.get(report_key)
-            df=pd.DataFrame(snapshot['rows']) if snapshot else pd.DataFrame()
-            if not snapshot:
-                st.info("Load rankings when needed; no automatic polling.")
-            elif df.empty:
-                st.info("No submitted results at snapshot time.")
-            else:
-                st.caption("Ranking snapshot: "+snapshot['at']+". Refresh manually for current results. Speed and timing-based rankings are provisional.")
-                for tab, rank in zip(st.tabs(["Combined","HSE Hazard","Customer Service"]), ["combined_rank","hse_rank","cs_rank"]):
-                    with tab:
-                        view = df[df[rank].notna()].sort_values(rank).copy()
-                        view['Medal'] = view[rank].map({1:'Gold',2:'Silver',3:'Bronze'}).fillna('')
-                        st.dataframe(view, hide_index=True)
-                buf = BytesIO()
-                with pd.ExcelWriter(buf, engine="openpyxl") as writer:
-                    for sheet, rank in [("Combined","combined_rank"),("HSE","hse_rank"),("Customer Service","cs_rank")]:
-                        safe = df[df[rank].notna()].sort_values(rank).copy()
-                        safe['Event mode']='OFFICIAL' if official else 'TEST'
-                        safe['Timing & rankings']='Provisional device-reported active time'
-                        for col in ['employee_name','employee_code']:
-                            safe[col] = safe[col].map(lambda x: "'"+str(x) if str(x).startswith(('=','+','-','@','\t','\r')) else str(x))
-                        safe.to_excel(writer,sheet_name=sheet,index=False)
-                st.download_button("Download results Excel",buf.getvalue(),("CCD_OFFICIAL_PROVISIONAL_" if official else "CCD_TEST_")+selected[:8]+"_results.xlsx")
     except Exception as exc:
         st.error("Competition operation failed: "+str(exc))
     st.stop()
