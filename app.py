@@ -7,10 +7,10 @@ import requests
 import streamlit as st
 import pydeck as pdk
 
-st.set_page_config(page_title="CCD | Admin V4.12.2", page_icon="📍", layout="wide", initial_sidebar_state="collapsed")
+st.set_page_config(page_title="CCD | Admin V4.13.0", page_icon="📍", layout="wide", initial_sidebar_state="collapsed")
 st.markdown('''<style>.block-container{padding-top:1rem;max-width:1450px}h1,h2,h3{color:#084a82}div[data-testid="stMetric"]{border:1px solid #dce6ef;border-radius:12px;padding:12px;background:#f8fbff}div[data-testid="stVerticalBlockBorderWrapper"]{border-radius:12px} .stButton>button[kind="primary"]{background:#00815d;border:0}@media(max-width:700px){.block-container{padding:0.7rem}.stDataFrame{font-size:12px}}</style>''', unsafe_allow_html=True)
 st.title("CUSTOMER CARE DAY")
-st.caption("WE CARE. YOU DRIVE. | Admin Dashboard V4.12.2 | Pakistan Standard Time (PKT)")
+st.caption("WE CARE. YOU DRIVE. | Admin Dashboard V4.13.0 | Pakistan Standard Time (PKT)")
 
 required = ["SUPABASE_URL", "SUPABASE_SERVICE_ROLE_KEY", "ADMIN_PASSWORD"]
 missing = [key for key in required if not st.secrets.get(key)]
@@ -39,7 +39,7 @@ with st.sidebar:
     if st.button("Sign out", use_container_width=True):
         st.session_state.admin_ok = False
         for k in list(st.session_state):
-            if k.startswith(("ccd_k_snapshot_","ccd_k_export_","ccd_l_preflight_")): st.session_state.pop(k,None)
+            if k.startswith(("ccd_k_snapshot_","ccd_k_export_","ccd_l_preflight_","ccd_n_")): st.session_state.pop(k,None)
         st.rerun()
     if st.button("Refresh from Supabase", use_container_width=True):
         st.cache_data.clear()
@@ -1832,7 +1832,117 @@ def ccd_k_monitor(event):
                         except Exception as exc: st.error('Finalization failed (if game writes are still in flight, retry): '+str(exc))
 
 
-workspace=st.sidebar.radio('Workspace',['Attendance','Champions League','Question & Hazard Bank (TEST)','Load Test (TEST)'])
+def ccd_storage_page_v4130():
+    """Manual, aggregate-only monitoring. No timer, photos or player requests."""
+    st.header('Database & Storage')
+    st.caption('Monitor database capacity after each Customer Care Day. No automatic polling.')
+    key='ccd_n_storage_snapshot'
+    budget=float(st.number_input('Database capacity budget (MB)',min_value=100,
+        max_value=1000000,value=500,step=100,key='ccd_n_capacity_budget'))
+    st.caption('Default planning budget: 500 decimal MB. Adjust to match your Supabase plan. This does not change the plan.')
+    if st.button('Refresh & record storage snapshot',type='primary',key='ccd_n_refresh'):
+        try:
+            with st.spinner('Reading aggregate database sizes…'):
+                data=competition_rpc('ccd_admin_storage_v4130',{'p_record':True})
+                if not isinstance(data,dict) or 'database_bytes' not in data:
+                    raise ValueError('Unexpected storage report')
+            st.session_state[key]=data
+        except Exception as exc:
+            st.error('Storage refresh failed. Install the Phase N SQL first, or retry when the system is quiet. '+str(exc))
+    data=st.session_state.get(key)
+    if not data:
+        st.info('Click refresh to measure the database and save a baseline.')
+        return
+    def mb(value):
+        return float(value or 0)/1_000_000
+    def pkstamp(value):
+        return datetime.fromisoformat(value.replace('Z','+00:00')).astimezone(ZoneInfo('Asia/Karachi'))
+    db=mb(data['database_bytes'])
+    pct=100*db/budget
+    st.caption('Snapshot: '+pkstamp(data['observed_at']).strftime('%d %b %Y, %H:%M:%S PKT')
+               +' · '+('Recorded in history' if data.get('recorded') else 'History recording limited to once per five minutes'))
+    a,b,c=st.columns(3)
+    a.metric('Database used',f'{db:,.2f} MB')
+    b.metric('Budget used',f'{pct:,.2f}%')
+    c.metric('Remaining budget',f'{max(0,budget-db):,.2f} MB')
+    st.progress(max(0.0,min(1.0,pct/100)))
+    if pct>=95:
+        st.error('Critical capacity: 95% or more. Review actual Supabase usage and arrange capacity before another event.')
+    elif pct>=85:
+        st.warning('High capacity usage: 85% or more. Review growth, backups and available capacity before rollout.')
+    elif pct>=70:
+        st.warning('Capacity watch: 70% or more. Review growth and plan additional headroom.')
+    else:
+        st.success('Database size is below the 70% planning alert threshold.')
+    st.caption('Database size includes table/index space, not Storage bucket usage or monthly network egress. Check Supabase Usage for plan quotas and disk metrics.')
+    st.subheader('HSE image optimization')
+    a,b=st.columns(2)
+    a.metric('HSE game records',f"{int(data.get('hse_games',0)):,}")
+    b.metric('CS game records',f"{int(data.get('cs_games',0)):,}")
+    a,b=st.columns(2)
+    a.metric('HSE records using references',f"{int(data.get('hse_reference_records',0)):,}")
+    b.metric('HSE records embedding photos',f"{int(data.get('hse_records_with_embedded_images',0)):,}")
+    if int(data.get('hse_unoptimized_records',0)):
+        st.error('Some HSE records are not fully optimized. Review the migration before official play.')
+    else:
+        st.success('No HSE game records contain embedded photo copies.')
+    a,b,c=st.columns(3)
+    a.metric('Game snapshot table',f"{mb(data.get('score_table_bytes')):,.2f} MB")
+    b.metric('HSE photo bank',f"{mb(data.get('bank_table_bytes')):,.2f} MB")
+    c.metric('Historical photo archive',f"{mb(data.get('legacy_table_bytes')):,.2f} MB")
+    m=data.get('migration')
+    if isinstance(m,dict):
+        st.write(f"Migration verified {int(m.get('hse_records',0)):,} HSE game records and compacted "
+                 f"{int(m.get('migrated_records',0)):,}.")
+        st.metric('Embedded photo payload removed',f"{mb(m.get('removed_embedded_bytes')):,.2f} MB")
+        st.caption(f"Historical exceptions preserved: {int(m.get('archive_photos',0)):,} distinct photographs "
+                   f"({mb(m.get('archive_bytes')):,.2f} MB of image payload). "
+                   "Payload reduction is not the same as physical disk reclaimed; space can be reused after normal vacuum.")
+    st.subheader('Monthly growth')
+    history=data.get('history') or []
+    if history:
+        frame=pd.DataFrame(history)
+        frame['Snapshot (PKT)']=frame['captured_at'].map(pkstamp)
+        frame=frame.sort_values('Snapshot (PKT)')
+        frame['Database (MB)']=frame['database_bytes'].map(mb)
+        frame['Game snapshots (MB)']=frame['score_table_bytes'].map(mb)
+        frame['Photo bank (MB)']=frame['bank_table_bytes'].map(mb)
+        st.line_chart(frame.set_index('Snapshot (PKT)')[['Database (MB)','Game snapshots (MB)','Photo bank (MB)']])
+        # Use the earliest retained observation, not assumed per-employee sizes.
+        first,last=frame.iloc[0],frame.iloc[-1]
+        days=(last['Snapshot (PKT)']-first['Snapshot (PKT)']).total_seconds()/86400
+        change=float(last['Database (MB)']-first['Database (MB)'])
+        if days>=28 and change>0:
+            monthly=change*30/days
+            a,b=st.columns(2)
+            a.metric('Observed 30-day growth',f'{monthly:,.2f} MB')
+            b.metric('Estimated months to budget',f'{max(0,budget-db)/monthly:,.1f}')
+            st.caption('Linear estimate from recorded database sizes. Actual growth may vary with new content, cleanup and participation; not a guarantee.')
+        else:
+            st.info('A positive growth estimate needs at least 28 days of observations. Record before and after each monthly event.')
+        display=frame[['Snapshot (PKT)','Database (MB)','Game snapshots (MB)','Photo bank (MB)','hse_games','cs_games']].copy()
+        display.columns=['Snapshot (PKT)','Database (MB)','Game snapshots (MB)','Photo bank (MB)','HSE records','CS records']
+        with st.expander('Storage history and CSV'):
+            st.dataframe(display.iloc[::-1],hide_index=True,use_container_width=True)
+            st.download_button('Download storage history CSV',display.to_csv(index=False).encode('utf-8-sig'),
+                file_name='CCD_storage_history.csv',mime='text/csv',key='ccd_n_history_csv')
+        st.caption('Up to 730 aggregate snapshots retained; at most one new history entry every five minutes.')
+    else:
+        st.info('No saved measurements yet. Record another snapshot when the system is quiet.')
+    with st.expander('Largest database tables'):
+        rows=data.get('largest_tables') or []
+        if rows:
+            sizes=pd.DataFrame(rows)
+            sizes['Size (MB)']=sizes['bytes'].map(mb).round(2)
+            st.dataframe(sizes[['relation','Size (MB)']].rename(columns={'relation':'Table'}),hide_index=True,use_container_width=True)
+        st.caption('Physical relation sizes include table indexes and associated TOAST storage. This list is not the full database total.')
+    st.info('Recommended: take a verified backup before significant schema changes, monitor database usage and network egress before/after each event, and retain all official attendance and game records.')
+
+
+workspace=st.sidebar.radio('Workspace',['Attendance','Champions League','Question & Hazard Bank (TEST)','Load Test (TEST)','Database & Storage'])
+if workspace=='Database & Storage':
+    ccd_storage_page_v4130()
+    st.stop()
 if workspace=='Load Test (TEST)':
     load_test_page()
     st.stop()
