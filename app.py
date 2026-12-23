@@ -7,10 +7,10 @@ import requests
 import streamlit as st
 import pydeck as pdk
 
-st.set_page_config(page_title="CCD | Admin V4.13.0", page_icon="📍", layout="wide", initial_sidebar_state="collapsed")
+st.set_page_config(page_title="CCD | Admin V4.14.0", page_icon="📍", layout="wide", initial_sidebar_state="collapsed")
 st.markdown('''<style>.block-container{padding-top:1rem;max-width:1450px}h1,h2,h3{color:#084a82}div[data-testid="stMetric"]{border:1px solid #dce6ef;border-radius:12px;padding:12px;background:#f8fbff}div[data-testid="stVerticalBlockBorderWrapper"]{border-radius:12px} .stButton>button[kind="primary"]{background:#00815d;border:0}@media(max-width:700px){.block-container{padding:0.7rem}.stDataFrame{font-size:12px}}</style>''', unsafe_allow_html=True)
 st.title("CUSTOMER CARE DAY")
-st.caption("WE CARE. YOU DRIVE. | Admin Dashboard V4.13.0 | Pakistan Standard Time (PKT)")
+st.caption("WE CARE. YOU DRIVE. | Admin Dashboard V4.14.0 | Pakistan Standard Time (PKT)")
 
 required = ["SUPABASE_URL", "SUPABASE_SERVICE_ROLE_KEY", "ADMIN_PASSWORD"]
 missing = [key for key in required if not st.secrets.get(key)]
@@ -39,7 +39,7 @@ with st.sidebar:
     if st.button("Sign out", use_container_width=True):
         st.session_state.admin_ok = False
         for k in list(st.session_state):
-            if k.startswith(("ccd_k_snapshot_","ccd_k_export_","ccd_l_preflight_","ccd_n_")): st.session_state.pop(k,None)
+            if k.startswith(("ccd_k_snapshot_","ccd_k_export_","ccd_l_preflight_","ccd_n_","ccd_o_")): st.session_state.pop(k,None)
         st.rerun()
     if st.button("Refresh from Supabase", use_container_width=True):
         st.cache_data.clear()
@@ -1939,7 +1939,319 @@ def ccd_storage_page_v4130():
     st.info('Recommended: take a verified backup before significant schema changes, monitor database usage and network egress before/after each event, and retain all official attendance and game records.')
 
 
-workspace=st.sidebar.radio('Workspace',['Attendance','Champions League','Question & Hazard Bank (TEST)','Load Test (TEST)','Database & Storage'])
+def ccd_o_timestamp(value):
+    stamp=datetime.fromisoformat(str(value).replace('Z','+00:00'))
+    if stamp.tzinfo is None:
+        raise ValueError('Expected timezone-aware timestamp')
+    return stamp
+
+
+def ccd_o_count(mapping,key):
+    value=mapping[key]
+    if type(value) is not int or value<0:
+        raise ValueError('Invalid count: '+key)
+    return value
+
+
+def ccd_o_findings(event,audit,storage,preflight,employees,budget,now):
+    """Read-only operational findings. Unknown fields fail closed, not as zero."""
+    if audit['event_id']!=event['id']:
+        raise ValueError('Event snapshot mismatch')
+    if not (0<employees and 0<budget):
+        raise ValueError('Invalid planning inputs')
+    starts=ccd_o_timestamp(event['starts_at'])
+    ends=ccd_o_timestamp(event['ends_at'])
+    checked=ccd_o_timestamp(audit['checked_at'])
+    measured=ccd_o_timestamp(storage['observed_at'])
+    stage='Before event' if now<starts else ('During event' if now<ends else 'After event')
+    stale=any(not 0<=(now-s).total_seconds()<=300 for s in (checked,measured))
+    if (checked<starts<=now) or (checked<ends<=now): stale=True
+    checks=[]
+    def row(label,state,detail):
+        checks.append({'Check':label,'Status':state,'Details':detail})
+    row('Snapshot freshness','REVIEW' if stale else 'PASS',
+        'Refresh within five minutes and after any event/bank change.')
+    bank=audit['bank']; participation=audit['attendance']; games=audit['games']; integrity=audit['integrity']
+    for key in ('cs_approved','hse_unique_approved','hse_approved_rows','hse_usable_rows',
+                'hse_duplicate_photo_groups','hse_duplicate_source_groups','hse_over_limit','hse_less_than_two_hazards'):
+        ccd_o_count(bank,key)
+    for key in ('checked_in','participants','both_submitted','one_submitted','no_submission','checked_in_no_attempt'):
+        ccd_o_count(participation,key)
+    for code in ('cs','hse'):
+        for key in ('allocated','submitted','prior_players_short','repeat_players','opened_pending','expired_unsubmitted','not_opened'):
+            ccd_o_count(games[code],key)
+        if games[code]['submitted']>games[code]['allocated']:
+            raise ValueError('Invalid participation counts')
+    ccd_o_count(audit,'hse_same_event_repeat_players')
+    bank_blocks,bank_notes=test_readiness_findings(audit)
+    row('Current content & repeats','REVIEW' if bank_blocks or bank_notes else 'PASS',
+        '; '.join(bank_blocks+bank_notes) if bank_blocks or bank_notes else 'Minimum approved content and repeat checks passed.')
+    # A historical report uses the current bank, not a reconstructed historical bank.
+    if stage=='After event':
+        row('Content scope','INFO','Current bank shown above; not proof of the bank at historical launch.')
+    for key in ('submitted','provisional_timing','breakdown_missing','score_or_time_out_of_range',
+                'breakdown_mismatch','active_timing_conflicts','missing_matching_checkins','allocation_count_mismatch','duplicate_employee_games'):
+        ccd_o_count(integrity,key)
+    issues=integrity_findings(integrity)
+    if integrity['breakdown_missing']:
+        issues.append(f"{integrity['breakdown_missing']} scores with missing breakdown")
+    total_submitted=sum(games[k]['submitted'] for k in ('cs','hse'))
+    unsubmitted=sum(games[k]['allocated']-games[k]['submitted'] for k in ('cs','hse'))
+    if total_submitted!=integrity['submitted']:
+        issues.append('Game submission counts differ from integrity audit.')
+    row('Score, allocation & check-in audit','REVIEW' if issues else ('PASS' if total_submitted else 'NOT TESTED'),
+        '; '.join(issues) if issues else ('No recorded issues in these checks.' if total_submitted else 'No submitted game scores to exercise the audit.'))
+    row('Allocated games without scores','REVIEW' if unsubmitted else 'INFO',
+        f'{unsubmitted:,} allocated games lack a stored score; phones may contain offline work not visible to the server.')
+    db=ccd_o_count(storage,'database_bytes')/1_000_000
+    pct=db/budget*100
+    row('Database planning capacity','REVIEW' if pct>=70 else 'PASS',
+        f'{db:,.2f} MB / {budget:,.0f} MB ({pct:.2f}%). Check actual Supabase Usage separately.')
+    hse=ccd_o_count(storage,'hse_games')
+    refs=ccd_o_count(storage,'hse_reference_records')
+    embedded=ccd_o_count(storage,'hse_records_with_embedded_images')
+    bad=ccd_o_count(storage,'hse_unoptimized_records')
+    row('HSE image reference integrity','REVIEW' if bad or embedded or refs!=hse else ('PASS' if hse else 'NOT TESTED'),
+        f'{refs:,} of {hse:,} global HSE records reference photos; {embedded:,} contain copies.')
+    if stage=='Before event':
+        if not event.get('official_v490'):
+            row('Official launch preflight','REVIEW','This is a test event, not an official competition.')
+        elif preflight is None:
+            row('Official launch preflight','REVIEW','Preflight not available; visit Champions League launch controls.')
+        else:
+            if preflight['event_id']!=event['id'] or not isinstance(preflight['blockers'],list):
+                raise ValueError('Launch preflight mismatch')
+            pretime=ccd_o_timestamp(preflight['checked_at'])
+            if not 0<=(now-pretime).total_seconds()<=300:
+                stale=True
+            blockers=preflight['blockers']
+            row('Official launch preflight','REVIEW' if blockers or not preflight['approval_current'] else 'PASS',
+                '; '.join(str(x) for x in blockers) if blockers else ('Current launch authorization recorded.' if preflight['approval_current'] else 'Authorize in existing launch controls after pilot and bank review.'))
+            if preflight['shortfall']:
+                row('Content target','REVIEW','Below the recommended 200 CS questions or 50 distinct HSE photos; review existing launch controls.')
+    elif stage=='After event':
+        row('Event results lock','PASS' if event.get('finalized_at_v4100') else 'REVIEW',
+            'Results finalized.' if event.get('finalized_at_v4100') else 'Review missing scores before using the existing finalization controls.')
+    else:
+        row('Live event','INFO','Monitor admitted waves, wait for synchronization, and pause new starts if necessary.')
+    for key in ('avg_photo_bytes','max_two_photo_bytes'):
+        ccd_o_count(audit['traffic'],key)
+    traffic=estimate_test_traffic(audit['traffic'],employees)
+    return {'stage':stage,'checks':checks,'stale':stale,'database_mb':db,'budget_used':pct,
+            'allocated':sum(games[k]['allocated'] for k in ('cs','hse')),
+            'submitted':total_submitted,'unsubmitted':unsubmitted,'traffic':traffic}
+
+
+def ccd_o_backup_evidence(raw,now):
+    """Parse a small workflow receipt; never represents independent authentication."""
+    if not raw or len(raw)>16384:
+        raise ValueError('Select the small VERIFICATION.txt from your successful workflow run.')
+    body=raw.decode('utf-8','strict')
+    required={
+        'CCD DATABASE BACKUP: RESTORE VERIFIED',
+        'Source before/after export: MATCH',
+        'Isolated SQL restoration: PASS (including roles; no SQL skipped)',
+        'Temporary local restore privileges reverted: PASS',
+        'Restored application row counts and row fingerprints: MATCH',
+        'Verification scope: public and ccd_competition tables.',
+        'Encryption round trip: PASS',
+        'Encrypted archive SHA-256: PASS'
+    }
+    lines=body.splitlines()
+    if not required.issubset(set(lines)):
+        raise ValueError('Receipt does not report all required verification checks as passed.')
+    if any('FAIL' in x.upper() or 'NOT VERIFIED' in x.upper() for x in lines):
+        raise ValueError('Receipt contains a failed verification.')
+    stamp=[x.removeprefix('UTC time: ') for x in lines if x.startswith('UTC time: ')]
+    count=[x.removeprefix('Application tables compared: ') for x in lines if x.startswith('Application tables compared: ')]
+    major=[x for x in lines if re.fullmatch(r'Source and isolated PostgreSQL major version: [0-9]+ \(MATCH\)',x)]
+    if len(stamp)!=1 or len(count)!=1 or not count[0].isdigit() or int(count[0])<6 or len(major)!=1:
+        raise ValueError('Receipt timestamp, table count or version check missing.')
+    t=ccd_o_timestamp(stamp[0])
+    age=(now-t).total_seconds()/86400
+    if age<0:
+        raise ValueError('Receipt timestamp is in the future.')
+    return {'utc':t.isoformat(),'tables':int(count[0]),'age_days':round(age,2),'recent':age<=7}
+
+
+def ccd_o_production_page():
+    st.header('Production Readiness & Recovery')
+    st.caption('Manual, aggregate-only operational review. Does not authorize launch, edit attendance, change scores, or perform a restore.')
+    events_key='ccd_o_events'
+    snapshot_key='ccd_o_snapshot'
+    if st.button('Load / refresh event list',key='ccd_o_events_refresh',type='primary'):
+        st.session_state.pop(snapshot_key,None)
+        st.session_state.pop(events_key,None)
+        try:
+            events=competition_rpc('ccd_admin_test_events',{})
+            if not isinstance(events,list):
+                raise ValueError('Unexpected event list')
+            st.session_state[events_key]=[e for e in events if not e.get('archived_at')]
+        except Exception:
+            st.error('Could not load events. Check Supabase connectivity and retry.')
+    events=st.session_state.get(events_key,[])
+    by_id={e['id']:e for e in events}
+    st.subheader('1. Event and capacity')
+    if not by_id:
+        st.info('Load the event list to begin. Archived events remain available in the previous administration screens.')
+        return
+    def event_label(eid):
+        e=by_id[eid]
+        stamp=ccd_o_timestamp(e['starts_at']).astimezone(ZoneInfo('Asia/Karachi'))
+        return f"{'Official' if e.get('official_v490') else 'Practice'} | {e['title']} | {stamp:%d %b %Y %H:%M} PKT"
+    eid=st.selectbox('Event',list(by_id),format_func=event_label,key='ccd_o_event')
+    event=by_id[eid]
+    employees=int(st.number_input('Expected participating employees',min_value=1,max_value=100000,value=1100,step=50,key='ccd_o_employees'))
+    capacity=float(st.number_input('Database planning budget (MB)',min_value=100,max_value=1000000,value=500,step=100,key='ccd_o_db_budget'))
+    if st.button('Run / refresh operational checks',type='primary',key='ccd_o_run'):
+        st.session_state.pop(snapshot_key,None)
+        try:
+            with st.spinner('Reading aggregate event and database checks…'):
+                # Refresh event status before audit; no per-player payload or picture fetch.
+                fresh=competition_rpc('ccd_admin_test_events',{})
+                chosen=next(e for e in fresh if e['id']==eid and not e.get('archived_at'))
+                audit=competition_rpc('ccd_admin_test_integrity_v470',{'p_event':eid})
+                storage=competition_rpc('ccd_admin_storage_v4130',{'p_record':False})
+                pre=None
+                if chosen.get('official_v490') and datetime.now(timezone.utc)<ccd_o_timestamp(chosen['starts_at']):
+                    pre=competition_rpc('ccd_admin_launch_preflight_v4110',{'p_event':eid})
+                ccd_o_findings(chosen,audit,storage,pre,employees,capacity,datetime.now(timezone.utc))
+                st.session_state[snapshot_key]={'event':chosen,'audit':audit,'storage':storage,'preflight':pre}
+        except Exception:
+            st.error('Operational checks could not be completed. Nothing was changed. Retry when quiet; use the existing individual checks to diagnose.')
+    snap=st.session_state.get(snapshot_key)
+    if not snap or snap['event']['id']!=eid:
+        st.info('Run operational checks for this event. The dashboard does not poll automatically.')
+        return
+    now=datetime.now(timezone.utc)
+    event=snap['event']; audit=snap['audit']; storage=snap['storage']
+    try:
+        report=ccd_o_findings(event,audit,storage,snap['preflight'],employees,capacity,now)
+    except Exception:
+        st.error('Snapshot incomplete or invalid. Refresh before relying on it.')
+        return
+    checked=ccd_o_timestamp(audit['checked_at']).astimezone(ZoneInfo('Asia/Karachi'))
+    st.caption(f"{report['stage']} · Snapshot: {checked:%d %b %Y %H:%M:%S} PKT · Refresh after changes or within five minutes of operational decisions.")
+    if report['stale']:
+        st.warning('Snapshot needs a refresh. Do not rely on it for rollout or finalization.')
+    elif any(x['Status']=='REVIEW' for x in report['checks']):
+        st.warning('Review flagged items before taking the next operational step.')
+    else:
+        st.success('No flagged items in the returned checks. This is not launch authorization or proof of unsynchronized phone data.')
+    a,b,c=st.columns(3)
+    a.metric('Database used',f"{report['database_mb']:,.2f} MB")
+    b.metric('Budget used',f"{report['budget_used']:.2f}%")
+    c.metric('Remaining budget',f"{max(0,capacity-report['database_mb']):,.2f} MB")
+    a,b,c=st.columns(3)
+    a.metric('Checked-in employees',audit['attendance']['checked_in'])
+    b.metric('Both games submitted',audit['attendance']['both_submitted'])
+    c.metric('Allocated without scores',report['unsubmitted'])
+    st.dataframe(pd.DataFrame(report['checks']),hide_index=True,use_container_width=True)
+    st.caption('Timing and speed-based rankings remain provisional. The audit checks stored records only; it cannot discover offline submissions not yet synchronized.')
+    history=storage.get('history') or []
+    if history:
+        observations=sorted((ccd_o_timestamp(h['captured_at']),ccd_o_count(h,'database_bytes')/1_000_000) for h in history)
+        first,last=observations[0],observations[-1]
+        days=(last[0]-first[0]).total_seconds()/86400
+        change=last[1]-first[1]
+        if days>=28 and change>0:
+            rate=change*30/days
+            st.metric('Observed 30-day database growth',f'{rate:.2f} MB')
+            st.caption(f'Linear estimate to planning budget: {max(0,capacity-report["database_mb"])/rate:.1f} months; actual growth may vary.')
+        else:
+            st.info('Growth forecast requires at least 28 days of positive measured growth. Record a snapshot before and after each monthly event in Database & Storage.')
+    st.subheader('2. Network traffic planning')
+    traffic=report['traffic']
+    # Existing Phase H calculation estimates encoded HSE photo response bytes only.
+    a,b=st.columns(2)
+    a.metric('Game allocation calls',f"{traffic['allocations']:,}")
+    b.metric('Final submission calls',f"{traffic['submissions']:,}")
+    st.write(f"Estimated HSE photo response volume: **{traffic['expected_photo_mb']:,.2f} MB**; largest-pair bound: **{traffic['max_photo_mb']:,.2f} MB**.")
+    st.caption('Estimates assume both games per employee, one allocation and one submission per game. They exclude attendance, rankings, retries, compression, other traffic and backups; not measured billable egress.')
+    usage={}
+    with st.expander('Record actual Supabase usage (optional)'):
+        st.caption('Copy the used and included/budget figures from the same usage scope and billing period. This is manual entry, not a live quota API.')
+        for title,unit in [('Uncached egress','GB'),('Cached egress','GB'),('Storage objects','GB')]:
+            left,right=st.columns(2)
+            k=title.lower().replace(' ','_')
+            used=float(left.number_input(f'{title} used ({unit})',min_value=0.0,value=0.0,step=0.1,key='ccd_o_used_'+eid+'_'+k))
+            limit=float(right.number_input(f'{title} budget ({unit})',min_value=0.0,value=0.0,step=0.1,key='ccd_o_limit_'+eid+'_'+k))
+            if limit>0:
+                ratio=used/limit*100
+                usage[k]={'used_gb':used,'budget_gb':limit,'percent':round(ratio,2)}
+                msg=f'{title}: {ratio:.1f}% of manually entered budget.'
+                if ratio>=70: st.warning(msg)
+                else: st.info(msg)
+            elif used>0:
+                st.warning('Enter the corresponding budget before calculating utilization.')
+        if usage:
+            st.caption('Manually entered usage values are operator-reported; review the source dashboard immediately before launch.')
+        else:
+            st.caption('Budget zero means not supplied; no utilization claim is made.')
+    st.subheader('3. Backup evidence')
+    st.markdown('Open the private backup repository → Actions → CCD Verified Database Backup. Download the latest successful artifact and retain its encrypted archive off GitHub.')
+    receipt=st.file_uploader('Optional: select VERIFICATION.txt only (not the encrypted archive or password)',type=['txt'],key='ccd_o_receipt_'+eid)
+    evidence=None
+    if receipt is not None:
+        try:
+            evidence=ccd_o_backup_evidence(receipt.getvalue(),now)
+            if evidence['recent']:
+                st.success(f"Receipt reports successful restore and encryption, {evidence['age_days']:.2f} days old.")
+            else:
+                st.warning(f"Receipt is {evidence['age_days']:.2f} days old. Run a fresh verified backup.")
+            st.caption(f"Compared tables: {evidence['tables']}. This checks the receipt text, not GitHub authenticity or archive availability.")
+        except Exception:
+            st.error('Receipt invalid or incomplete. Use VERIFICATION.txt from the successful backup artifact.')
+    else:
+        st.info('No backup receipt supplied. Independent confirmation is required.')
+    st.subheader('4. Operator checklist')
+    st.caption('Session-only confirmations. They do not change event state; download the review report to keep a copy.')
+    if report['stage']=='Before event':
+        tasks=['Downloaded recent verified encrypted backup and securely stored passphrase separately.',
+               'Reviewed Supabase Usage (database, Storage and current billing-period egress) with adequate headroom.',
+               'Verified APK, approved content and test pilot via existing launch controls.',
+               'Confirmed event times in PKT, attendance flow, staged admissions and sync instructions.']
+    elif report['stage']=='During event':
+        tasks=['Reviewed Supabase Usage and current traffic; halt new starts if necessary.',
+               'Monitoring errors and the rollout waves; no bank edits during the event.',
+               'Reminded players to synchronize before event ends; no unsafe allocation disable.']
+    else:
+        tasks=['Reviewed unsubmitted games and actual participation; checked final reports and rankings.',
+               'Reviewed provisional timing and any integrity concerns before awards.',
+               'Recorded a post-event storage snapshot in Database & Storage and reviewed Supabase Usage.',
+               'Downloaded a new verified post-event encrypted backup.']
+    token=eid+'_'+report['stage']+'_'+audit['checked_at']
+    confirmed=[st.checkbox(t,key='ccd_o_task_'+token+'_'+str(i)) for i,t in enumerate(tasks)]
+    if evidence and report['stage']=='After event' and ccd_o_timestamp(evidence['utc'])<ccd_o_timestamp(event['ends_at']):
+        st.warning('Backup receipt predates event end. Generate and download a post-event backup.')
+    current_receipt=bool(evidence and evidence['recent'] and (report['stage']!='After event' or ccd_o_timestamp(evidence['utc'])>=ccd_o_timestamp(event['ends_at'])))
+    if all(confirmed) and not report['stale'] and current_receipt:
+        st.info('Operator checklist complete and recent receipt supplied. Review any flagged checks and use the existing authorized event controls.')
+    st.subheader('5. Recovery instructions')
+    with st.expander('Emergency recovery and rollback'):
+        st.markdown('''1. Pause **new game starts** using existing rollout controls; keep submissions available if the system is safe. Never disable allocation before pending phones synchronize.
+2. Preserve the current database and deployment revision. Record the incident and notify the responsible administrator.
+3. Locate the newest verified encrypted backup; check its SHA-256 checksum and verification receipt. Keep credentials and passphrase private.
+4. Restore to a **separate isolated compatible database** first. Validate attendance, game counts, historical rankings, access policies and APK behavior.
+5. Assess records created after the backup, recover any possible missing data, and plan the production cutover only after approval. Never automatically restore over production.
+6. For a dashboard-only regression, revert the latest dashboard commit. Phase O introduces no SQL or APK changes. Keep the weekly backup and existing verified backup history.''')
+    text_report={'phase':'O V4.14.0','event_id':eid,'event_title':event['title'],'official':bool(event.get('official_v490')),
+                 'snapshot_utc':audit['checked_at'],'storage_snapshot_utc':storage['observed_at'],
+                 'generated_utc':now.isoformat(),'stage':report['stage'],'snapshot_stale':report['stale'],
+                 'checks':report['checks'],'attendance':audit['attendance'],
+                 'games':{k:{x:games for x,games in audit['games'][k].items() if x in ('allocated','submitted','opened_pending','expired_unsubmitted','not_opened')} for k in ('cs','hse')},
+                 'expected_employees':employees,'traffic_estimate':traffic,'operator_entered_usage':usage,
+                 'backup_receipt_text_check_only':evidence,'receipt_recent_and_after_end_if_required':current_receipt,
+                 'operator_confirmations':dict(zip(tasks,confirmed)),
+                 'note':'Advisory, not official event approval or an independently verified backup. No employee identifiers or answer/photo payloads.'}
+    st.download_button('Download operational review (JSON)',json.dumps(text_report,indent=2,ensure_ascii=False).encode('utf-8'),
+        file_name='CCD_Operational_Review_'+eid[:8]+'.json',mime='application/json',key='ccd_o_download')
+
+
+workspace=st.sidebar.radio('Workspace',['Attendance','Champions League','Question & Hazard Bank (TEST)','Load Test (TEST)','Database & Storage','Production Readiness & Recovery'])
+if workspace=='Production Readiness & Recovery':
+    ccd_o_production_page()
+    st.stop()
 if workspace=='Database & Storage':
     ccd_storage_page_v4130()
     st.stop()
